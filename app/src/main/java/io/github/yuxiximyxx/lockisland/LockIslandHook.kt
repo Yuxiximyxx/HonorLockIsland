@@ -126,6 +126,7 @@ private object Island {
         private var expandedBox: LinearLayout? = null
         private var expandedScroll: ScrollView? = null
         private var expanded = false
+        private var weHidStack = false // 只恢复自己藏过的，绝不无条件设 VISIBLE 盖系统判定
         private var expandField: java.lang.reflect.Field? = null
         private var expandFieldSearched = false
         private var probed = false
@@ -291,6 +292,13 @@ private object Island {
             catch (t: Throwable) { false }
         }
 
+        private fun restoreStackIfWeHid() {
+            if (weHidStack) {
+                weHidStack = false
+                if (stack.visibility == View.INVISIBLE) stack.visibility = View.VISIBLE
+            }
+        }
+
         /** 状态变化立即执行门控，不等轮询 */
         fun applyGate() {
             handler.post {
@@ -298,7 +306,7 @@ private object Island {
                     if (!locked()) {
                         root?.visibility = View.GONE
                         expanded = false
-                        if (stack.visibility != View.VISIBLE) stack.visibility = View.VISIBLE
+                        restoreStackIfWeHid()
                     }
                 } catch (t: Throwable) {}
             }
@@ -366,7 +374,7 @@ private object Island {
             val isLocked = locked()
             if (!cfg.enabled || !isLocked) {
                 root?.visibility = View.GONE
-                if (stack.visibility != View.VISIBLE) stack.visibility = View.VISIBLE
+                restoreStackIfWeHid()
                 expanded = false
                 return
             }
@@ -378,14 +386,16 @@ private object Island {
             val hasMedia = m != null && (playing || m.metadata != null)
             if (!hasMedia && notifs.isEmpty()) {
                 r.visibility = View.GONE
-                if (stack.visibility != View.VISIBLE) stack.visibility = View.VISIBLE
+                restoreStackIfWeHid()
                 return
             }
             r.visibility = View.VISIBLE
             r.bringToFront()
             if (cfg.hideOriginal && !expanded) {
-                if (stack.visibility != View.INVISIBLE) stack.visibility = View.INVISIBLE
-            } else if (stack.visibility != View.VISIBLE) stack.visibility = View.VISIBLE
+                if (stack.visibility == View.VISIBLE) {
+                    stack.visibility = View.INVISIBLE; weHidStack = true
+                }
+            } else restoreStackIfWeHid()
 
             val priv = hideContent()
             val sig = buildString {
