@@ -64,6 +64,10 @@ class LockIslandHook : IXposedHookLoadPackage {
             val cls = XposedHelpers.findClass(STATE_CLASS, lpparam.classLoader)
             XposedHelpers.findAndHookMethod(cls, "setState", Int::class.javaPrimitiveType,
                 object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        // 进入 KEYGUARD 同步预隐藏，赶在亮屏首帧渲染前
+                        Island.onStateEntering(p.args[0] as Int)
+                    }
                     override fun afterHookedMethod(p: MethodHookParam) {
                         statusBarState = p.args[0] as Int
                         Island.onStateChanged()
@@ -97,6 +101,10 @@ private data class NotifItem(val sbn: StatusBarNotification) {
 
 private object Island {
     private val controllers = WeakHashMap<ViewGroup, Controller>()
+    fun onStateEntering(state: Int) {
+        val list = synchronized(controllers) { controllers.values.toList() }
+        list.forEach { it.preHide(state) }
+    }
     fun onStateChanged() {
         val list = synchronized(controllers) { controllers.values.toList() }
         list.forEach { it.applyGate() }
@@ -127,6 +135,7 @@ private object Island {
         private var expandedScroll: ScrollView? = null
         private var expanded = false
         private var weHidStack = false // 只恢复自己藏过的，绝不无条件设 VISIBLE 盖系统判定
+        @Volatile private var cachedCfg = Config.Cfg()
         private var expandField: java.lang.reflect.Field? = null
         private var expandFieldSearched = false
         private var probed = false
@@ -149,7 +158,27 @@ private object Island {
                 maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
             }
 
+        fun preHide(state: Int) {
+            try {
+                if (state == 1 && cachedCfg.enabled && cachedCfg.hideOriginal && !expanded &&
+                    stack.visibility == View.VISIBLE) {
+                    stack.visibility = View.INVISIBLE; weHidStack = true
+                }
+            } catch (t: Throwable) {}
+        }
+
         fun start() {
+            // 绘制前拦截：息屏/亮屏系统重置可见性后，首帧渲染前再藏，防闪现原列表
+            try {
+                stack.viewTreeObserver.addOnPreDrawListener {
+                    if (LockIslandHook.statusBarState == 1 && cachedCfg.enabled &&
+                        cachedCfg.hideOriginal && !expanded &&
+                        stack.visibility == View.VISIBLE) {
+                        stack.visibility = View.INVISIBLE; weHidStack = true
+                    }
+                    true
+                }
+            } catch (t: Throwable) {}
             handler.post(object : Runnable {
                 override fun run() {
                     try { tick() } catch (t: Throwable) {
@@ -370,7 +399,7 @@ private object Island {
         }
 
         private fun tick() {
-            val cfg = Config.read()
+            val cfg = Config.read(); cachedCfg = cfg
             val isLocked = locked()
             if (!cfg.enabled || !isLocked) {
                 root?.visibility = View.GONE

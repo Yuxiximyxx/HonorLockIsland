@@ -37,12 +37,12 @@ jobs:
         run: |
           mkdir -p dist
           SRC=$(ls app/build/outputs/apk/release/*.apk | head -1)
-          cp "$SRC" dist/HonorLockIsland-0.1.2-release.apk
+          cp "$SRC" dist/HonorLockIsland-0.1.3-release.apk
           ls -lh dist
       - name: Verify signature
         run: |
           SDK=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$SDK/apksigner" verify --print-certs dist/HonorLockIsland-0.1.2-release.apk
+          "$SDK/apksigner" verify --print-certs dist/HonorLockIsland-0.1.3-release.apk
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -52,10 +52,10 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.2
-          name: HonorLockIsland 0.1.2 — 三修：删自绘圆钮/控制中心门控/点按展开
+          tag_name: v0.1.3
+          name: HonorLockIsland 0.1.3 — 三修：删自绘圆钮/控制中心门控/点按展开
           body: |
-            ## HonorLockIsland 0.1.2
+            ## HonorLockIsland 0.1.3
             锁屏通知收纳底部胶囊堆叠，最新通知+计数，点按展开列表；
             音乐优先占岛（曲目+播放/暂停），胶囊避让系统原快捷钮；
             岛只在锁屏态显示，下拉控制中心立即退场并恢复原列表；点按展开修复。
