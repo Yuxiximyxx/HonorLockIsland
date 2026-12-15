@@ -1,0 +1,3 @@
+-keep class io.github.yuxiximyxx.lockisland.** { *; }
+-keep class * implements de.robv.android.xposed.IXposedHookLoadPackage { *; }
+-dontwarn de.robv.android.xposed.**
