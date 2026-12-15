@@ -84,16 +84,14 @@ private fun SettingsScreen() {
     var enabled by remember { mutableStateOf(prefs.getBoolean("enabled", true)) }
     var hideOriginal by remember { mutableStateOf(prefs.getBoolean("hideOriginal", true)) }
     var musicPriority by remember { mutableStateOf(prefs.getBoolean("musicPriority", true)) }
-    var shortcuts by remember { mutableStateOf(prefs.getBoolean("shortcuts", true)) }
 
     fun save() {
         prefs.edit()
             .putBoolean("enabled", enabled)
             .putBoolean("hideOriginal", hideOriginal)
             .putBoolean("musicPriority", musicPriority)
-            .putBoolean("shortcuts", shortcuts)
             .apply()
-        writeStamp(context, Config.Cfg(enabled, hideOriginal, musicPriority, shortcuts))
+        writeStamp(context, Config.Cfg(enabled, hideOriginal, musicPriority, false))
     }
 
     Scaffold(topBar = { SmallTopAppBar(title = "荣耀锁屏岛") }) { padding ->
@@ -121,12 +119,6 @@ private fun SettingsScreen() {
                     summary = "有媒体播放时胶囊显示曲目与播放/暂停，通知计数在右侧",
                     checked = musicPriority,
                     onCheckedChange = { musicPriority = it; save() },
-                )
-                SuperSwitch(
-                    title = "手电与相机圆钮",
-                    summary = "胶囊两侧显示手电、相机快捷圆钮",
-                    checked = shortcuts,
-                    onCheckedChange = { shortcuts = it; save() },
                 )
             }
             Spacer(Modifier.height(12.dp))

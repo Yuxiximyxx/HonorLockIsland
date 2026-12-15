@@ -4,21 +4,18 @@ import android.app.KeyguardManager
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
-import android.provider.MediaStore
 import android.provider.Settings
 import android.service.notification.StatusBarNotification
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -69,6 +66,7 @@ class LockIslandHook : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(p: MethodHookParam) {
                         statusBarState = p.args[0] as Int
+                        Island.onStateChanged()
                     }
                 })
             diag("probe: state controller hooked")
@@ -99,6 +97,10 @@ private data class NotifItem(val sbn: StatusBarNotification) {
 
 private object Island {
     private val controllers = WeakHashMap<ViewGroup, Controller>()
+    fun onStateChanged() {
+        val list = synchronized(controllers) { controllers.values.toList() }
+        list.forEach { it.applyGate() }
+    }
     fun attach(stack: ViewGroup) {
         synchronized(controllers) {
             if (controllers.containsKey(stack)) return
@@ -123,10 +125,9 @@ private object Island {
         private var playBtn: TextView? = null
         private var expandedBox: LinearLayout? = null
         private var expandedScroll: ScrollView? = null
-        private var torchBtn: TextView? = null
-        private var camBtn: TextView? = null
         private var expanded = false
-        private var torchOn = false
+        private var expandField: java.lang.reflect.Field? = null
+        private var expandFieldSearched = false
         private var probed = false
         private var lastSignature = ""
         private var media: MediaController? = null
@@ -153,7 +154,7 @@ private object Island {
                     try { tick() } catch (t: Throwable) {
                         LockIslandHook.diag("tick failed: ${t.javaClass.name}: ${t.message}")
                     }
-                    handler.postDelayed(this, 800)
+                    handler.postDelayed(this, 400)
                 }
             })
         }
@@ -168,38 +169,44 @@ private object Island {
             return fallback
         }
 
+        // 面板父容器会拦截锁屏手势吞点击：岛内触摸禁止父级拦截
+        private fun guardTouch(v: View) {
+            v.isClickable = true
+            v.setOnTouchListener { view, ev ->
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    var par = view.parent
+                    while (par != null) {
+                        par.requestDisallowInterceptTouchEvent(true)
+                        par = par.parent
+                    }
+                }
+                false
+            }
+        }
+
         private fun ensureRoot(): FrameLayout? {
             root?.let { if (it.parent != null) return it }
             val panel = panelRoot() ?: return null
             if (!probed) { probed = true; probe(panel) }
-            val r = FrameLayout(ctx)
+            val r = FrameLayout(ctx).apply { isClickable = false; isFocusable = false }
             // 展开列表
             expandedBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
             expandedScroll = ScrollView(ctx).apply {
                 background = glass(24, 150); visibility = View.GONE
                 addView(expandedBox)
             }
+            expandedScroll?.let { guardTouch(it) }
             r.addView(expandedScroll, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(320)).apply {
                 gravity = Gravity.BOTTOM; leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(104)
             })
-            // 底部一行：手电 / 胶囊 / 相机
-            val row = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            }
-            torchBtn = label("🔦", 20f).apply {
-                gravity = Gravity.CENTER; background = glass(28)
-                setOnClickListener { toggleTorch() }
-            }
-            camBtn = label("📷", 20f).apply {
-                gravity = Gravity.CENTER; background = glass(28)
-                setOnClickListener { openCamera() }
-            }
+            // 只做胶囊：居中，宽度收在系统原手电/相机快捷钮之间避让
             val capsule = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 background = glass(32); setPadding(dp(16), dp(8), dp(12), dp(8))
-                setOnClickListener { expanded = !expanded; lastSignature = "" }
+                setOnClickListener { expanded = !expanded; lastSignature = ""; tick() }
             }
+            guardTouch(capsule)
             val texts = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
             capsuleTitle = label("", 15f, true)
             capsuleSub = label("", 13f).apply { setTextColor(Color.argb(200, 255, 255, 255)) }
@@ -215,15 +222,11 @@ private object Island {
                 setPadding(dp(10), 0, dp(4), 0)
                 setOnClickListener { togglePlay() }
             }
+            playBtn?.let { guardTouch(it) }
             capsule.addView(playBtn)
-            row.addView(torchBtn, LinearLayout.LayoutParams(dp(56), dp(56)))
-            row.addView(capsule, LinearLayout.LayoutParams(0, dp(64), 1f).apply {
-                leftMargin = dp(12); rightMargin = dp(12)
-            })
-            row.addView(camBtn, LinearLayout.LayoutParams(dp(56), dp(56)))
-            r.addView(row, FrameLayout.LayoutParams(
+            r.addView(capsule, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(64)).apply {
-                gravity = Gravity.BOTTOM; leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(28)
+                gravity = Gravity.BOTTOM; leftMargin = dp(88); rightMargin = dp(88); bottomMargin = dp(28)
             })
             panel.addView(r, ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -251,13 +254,54 @@ private object Island {
             } catch (t: Throwable) { LockIslandHook.diag("probe failed: ${t.message}") }
         }
 
+        /** 只许 KEYGUARD(1) 显示。SHADE_LOCKED(2)=锁屏下拉通知/控制中心，
+         *  v0.1.0 误当锁屏导致控制中心叠加错乱、原列表被藏。 */
         private fun locked(): Boolean {
             val s = LockIslandHook.statusBarState
-            if (s == 1 || s == 2) return true
-            if (s == 0 || s == 3) return false
+            if (s != -1) return s == 1 && !panelExpanding()
             return try {
-                (ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
+                (ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked &&
+                    !panelExpanding()
             } catch (t: Throwable) { false }
+        }
+
+        /** 面板展开度>0 说明正在下拉（状态未切走的过渡帧也退场） */
+        private fun panelExpanding(): Boolean {
+            val panel = panelRoot() ?: return false
+            if (!expandFieldSearched) {
+                expandFieldSearched = true
+                var cls: Class<*>? = panel.javaClass
+                while (cls != null && expandField == null) {
+                    for (f in cls.declaredFields) {
+                        val n = f.name.lowercase()
+                        if ((f.type == Float::class.javaPrimitiveType || f.type == Float::class.java) &&
+                            (n.contains("expandedfraction") || n.contains("expansionfraction") ||
+                             n.contains("panelfraction"))) {
+                            f.isAccessible = true; expandField = f
+                            LockIslandHook.diag("probe: panel expand field ${f.name}")
+                            break
+                        }
+                    }
+                    cls = cls.superclass
+                }
+                if (expandField == null) LockIslandHook.diag("probe: panel expand field not found")
+            }
+            val f = expandField ?: return false
+            return try { (f.get(panel) as? Number)?.toFloat()?.let { it > 0.02f } ?: false }
+            catch (t: Throwable) { false }
+        }
+
+        /** 状态变化立即执行门控，不等轮询 */
+        fun applyGate() {
+            handler.post {
+                try {
+                    if (!locked()) {
+                        root?.visibility = View.GONE
+                        expanded = false
+                        if (stack.visibility != View.VISIBLE) stack.visibility = View.VISIBLE
+                    }
+                } catch (t: Throwable) {}
+            }
         }
 
         private fun collectNotifs(): List<NotifItem> {
@@ -338,8 +382,7 @@ private object Island {
                 return
             }
             r.visibility = View.VISIBLE
-            torchBtn?.visibility = if (cfg.shortcuts) View.VISIBLE else View.GONE
-            camBtn?.visibility = if (cfg.shortcuts) View.VISIBLE else View.GONE
+            r.bringToFront()
             if (cfg.hideOriginal && !expanded) {
                 if (stack.visibility != View.INVISIBLE) stack.visibility = View.INVISIBLE
             } else if (stack.visibility != View.VISIBLE) stack.visibility = View.VISIBLE
@@ -398,6 +441,7 @@ private object Island {
                         }
                     }
                 }
+                guardTouch(row)
                 row.addView(label(
                     (if (secret) appLabel(item.sbn.packageName)
                      else item.title.ifEmpty { appLabel(item.sbn.packageName) }) +
@@ -424,25 +468,5 @@ private object Island {
             } catch (t: Throwable) { LockIslandHook.diag("media toggle failed: ${t.message}") }
         }
 
-        private fun toggleTorch() {
-            try {
-                val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                val id = cm.cameraIdList.firstOrNull { cid ->
-                    val ch = cm.getCameraCharacteristics(cid)
-                    ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
-                        ch.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-                } ?: cm.cameraIdList.firstOrNull() ?: return
-                torchOn = !torchOn
-                cm.setTorchMode(id, torchOn)
-            } catch (t: Throwable) { LockIslandHook.diag("torch failed: ${t.message}") }
-        }
-
-        private fun openCamera() {
-            try {
-                val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                ctx.startActivity(intent)
-            } catch (t: Throwable) { LockIslandHook.diag("camera failed: ${t.message}") }
-        }
     }
 }
