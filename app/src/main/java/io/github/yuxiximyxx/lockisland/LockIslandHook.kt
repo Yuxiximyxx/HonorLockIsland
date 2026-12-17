@@ -2383,10 +2383,22 @@ private object Island {
                 .setDuration(135L)
                 .setInterpolator(easeInOut)
                 .withEndAction {
-                    activeCardIndex = nextIdx
-                    pinnedCardId = cards[nextIdx].id
+                    // 动画期间 tick 仍会重建 cards（守卫只拦 render），通知增减时预计算的 nextIdx 可能越界
+                    if (cards.isEmpty()) {
+                        cap.translationX = 0f
+                        cap.scaleX = 1f
+                        cap.scaleY = 1f
+                        content?.alpha = 1f
+                        back.alpha = backRestAlpha
+                        backContent?.alpha = backRestContentAlpha
+                        animatingDeckSwitch = false
+                        return@withEndAction
+                    }
+                    val safeIdx = nextIdx.coerceIn(0, cards.size - 1)
+                    activeCardIndex = safeIdx
+                    pinnedCardId = cards[safeIdx].id
                     LockIslandHook.diag(
-                        "swipe: deck flip -> $nextIdx/${cards.size} tier=${cards[nextIdx].tier} pkg=${cards[nextIdx].pkg}"
+                        "swipe: deck flip -> $safeIdx/${cards.size} tier=${cards[safeIdx].tier} pkg=${cards[safeIdx].pkg}"
                     )
                     lastSignature = ""
                     renderCurrentCard()
