@@ -1914,23 +1914,32 @@ private object Island {
         private val easeInOut = PathInterpolator(0.4f, 0f, 0.2f, 1f)
         private val jellyBounce = OvershootInterpolator(1.35f)
 
+        private class CardSlotViews(
+            val root: LinearLayout,
+            val artWrap: FrameLayout,
+            val art: ImageView,
+            val artRing: View,
+            val liveDot: View,
+            val title: TextView,
+            val sub: TextView,
+            val badge: TextView,
+            val playBtn: ImageView,
+            val playPauseVector: PlayPauseDrawable,
+            var lastArtIsMusic: Boolean? = null,
+        )
+
         private var root: FrameLayout? = null
         private var capsuleHost: FrameLayout? = null
         private var backCapsule: LiquidGlassCapsuleView? = null
+        private var backSlot: CardSlotViews? = null
         private var capsule: LiquidGlassCapsuleView? = null
+        private var frontSlot: CardSlotViews? = null
         private var capsuleContent: LinearLayout? = null
         private var artWrap: FrameLayout? = null
-        private var capsuleArt: ImageView? = null
-        private var artRing: View? = null
-        private var capsuleTitle: TextView? = null
-        private var capsuleSub: TextView? = null
-        private var liveDot: View? = null
-        private var badge: TextView? = null
-        private var playBtn: ImageView? = null
         private var pageDots: PageDotsView? = null
-        private val playPauseVector = PlayPauseDrawable(true)
         private var mountedInBottomTools = false
-        private var lastArtIsMusic: Boolean? = null
+        private var backPreviewIndex = -1
+        private var backPreviewSig = ""
 
         private var expanded = false
         private var weHidStack = false
@@ -1972,6 +1981,7 @@ private object Island {
 
         private val backRestScale = 0.92f
         private val backRestAlpha = 0.68f
+        private val backRestContentAlpha = 0.42f
         private fun backRestTy(): Float = dpf(5f)
 
         fun isSuppressingClockAvoidance(): Boolean =
@@ -2074,19 +2084,19 @@ private object Island {
                 val btnBg = if (darkFg) Color.argb(26, 0, 0, 0) else Color.argb(42, 255, 255, 255)
                 val ringColor = if (darkFg) Color.argb(56, 0, 0, 0) else Color.argb(74, 255, 255, 255)
 
-                capsuleTitle?.setTextColor(primaryFg)
-                capsuleSub?.setTextColor(subFg)
-                badge?.setTextColor(primaryFg)
-                (badge?.background as? GradientDrawable)?.setColor(pillBg)
-                (playBtn?.background as? GradientDrawable)?.setColor(btnBg)
-                playPauseVector.setTintColor(primaryFg)
-                playBtn?.drawable?.let { drw ->
-                    if (drw !== playPauseVector) drw.setTint(primaryFg)
+                val ringStroke = Math.max(1, (0.65f * ctx.resources.displayMetrics.density).toInt())
+                for (slot in listOfNotNull(frontSlot, backSlot)) {
+                    slot.title.setTextColor(primaryFg)
+                    slot.sub.setTextColor(subFg)
+                    slot.badge.setTextColor(primaryFg)
+                    (slot.badge.background as? GradientDrawable)?.setColor(pillBg)
+                    (slot.playBtn.background as? GradientDrawable)?.setColor(btnBg)
+                    slot.playPauseVector.setTintColor(primaryFg)
+                    slot.playBtn.drawable?.let { drw ->
+                        if (drw !== slot.playPauseVector) drw.setTint(primaryFg)
+                    }
+                    (slot.artRing.background as? GradientDrawable)?.setStroke(ringStroke, ringColor)
                 }
-                (artRing?.background as? GradientDrawable)?.setStroke(
-                    Math.max(1, (0.65f * ctx.resources.displayMetrics.density).toInt()),
-                    ringColor
-                )
                 if (cards.size > 1) renderPageDots(cards.size, activeCardIndex)
             }
         }
@@ -2142,6 +2152,11 @@ private object Island {
                 back.scaleY = backRestScale
                 back.alpha = backRestAlpha
             }
+            backSlot?.root?.let { bc ->
+                bc.animate().cancel()
+                bc.alpha = backRestContentAlpha
+                bc.translationX = 0f
+            }
         }
 
         private fun resetCapsuleAnimProps() {
@@ -2178,25 +2193,48 @@ private object Island {
             return true
         }
 
-        /** 左右拖拽：主胶囊纯轴对齐果冻拉伸 + 内容轻淡 + 背板实时上浮放大（不改带 HnMaterial 主胶囊的 alpha/rotation，避免音乐锁屏流光层闪烁） */
+        /** 绑定底层背板到指定下标的通知卡（1:1 完整镜像主卡排版，避免重复绑定） */
+        private fun ensureBackPreviewCard(targetIdx: Int) {
+            if (cards.size <= 1) return
+            val slot = backSlot ?: return
+            val safeIdx = ((targetIdx % cards.size) + cards.size) % cards.size
+            val card = cards[safeIdx]
+            val sig = buildString {
+                append(safeIdx).append('/').append(cards.size).append('|')
+                append(card.id).append('|').append(card.tier).append('|')
+                append(card.title).append('|').append(card.subtitle).append('|')
+                append(card.playing).append('|').append(card.secret)
+            }
+            if (safeIdx == backPreviewIndex && sig == backPreviewSig) return
+            backPreviewIndex = safeIdx
+            backPreviewSig = sig
+            bindCardToSlot(slot, card, safeIdx, cards.size, isFront = false)
+        }
+
+        /** 左右抽卡推开：上层主胶囊横向拉开露出真实底层通知卡，底层按方向实时预显目标卡并同步上浮放大变清晰（主胶囊全程 alpha=1、rotation=0 防音乐锁屏流光闪烁） */
         private fun applyHorizontalJellyDrag(dx: Float) {
             val cap = capsule ?: return
             val content = capsuleContent
             val back = backCapsule
+            val backContent = backSlot?.root
             val multi = cards.size > 1
-            val maxDrag = dpf(110f)
-            val progress = (Math.abs(dx) / maxDrag).coerceIn(0f, 1f)
+            val maxSlide = Math.max(cap.width * 0.52f, dpf(116f))
+            val progress = (Math.abs(dx) / maxSlide).coerceIn(0f, 1f)
 
             cap.animate().cancel()
             content?.animate()?.cancel()
             if (multi) {
-                cap.translationX = (dx * 0.62f).coerceIn(-dpf(78f), dpf(78f))
+                // 根据当前拖动方向实时预览将要切到的那一条通知（左滑下一条 / 右滑上一条）
+                val previewDelta = if (dx <= 0f) 1 else -1
+                ensureBackPreviewCard(activeCardIndex + previewDelta)
+
+                cap.translationX = (dx * 0.85f).coerceIn(-maxSlide, maxSlide)
                 cap.rotation = 0f
                 cap.alpha = 1f
                 // 轴对齐果冻形变：沿拖动方向微微拉长、垂直微压扁
-                cap.scaleX = 1f + 0.045f * progress
-                cap.scaleY = 1f - 0.052f * progress
-                content?.alpha = (1f - 0.38f * progress).coerceIn(0.62f, 1f)
+                cap.scaleX = 1f + 0.038f * progress
+                cap.scaleY = 1f - 0.044f * progress
+                content?.alpha = (1f - 0.18f * progress).coerceIn(0.82f, 1f)
 
                 if (back != null && back.visibility == View.VISIBLE) {
                     back.animate().cancel()
@@ -2205,6 +2243,8 @@ private object Island {
                     back.scaleY = bScale
                     back.translationY = backRestTy() * (1f - progress)
                     back.alpha = backRestAlpha + (1f - backRestAlpha) * progress
+                    backContent?.animate()?.cancel()
+                    backContent?.alpha = backRestContentAlpha + (1f - backRestContentAlpha) * progress
                 }
                 val crossed = Math.abs(dx) >= dp(28)
                 if (crossed && !swipeDetentFired) {
@@ -2251,7 +2291,7 @@ private object Island {
             }
         }
 
-        /** 未达阈值：果冻 Q 弹归位（带轻微 Overshoot） */
+        /** 未达阈值：果冻 Q 弹归位（带轻微 Overshoot），并将背板恢复默认预显下一条 */
         private fun springDeckBackToRest() {
             capsule?.let { cap ->
                 cap.setPullHighlight(0f)
@@ -2272,6 +2312,11 @@ private object Island {
                 ?.setDuration(180L)
                 ?.setInterpolator(easeOut)
                 ?.start()
+            backSlot?.root?.animate()
+                ?.alpha(backRestContentAlpha)
+                ?.setDuration(200L)
+                ?.setInterpolator(easeOut)
+                ?.start()
             backCapsule?.animate()
                 ?.translationY(backRestTy())
                 ?.scaleX(backRestScale)
@@ -2279,10 +2324,15 @@ private object Island {
                 ?.alpha(backRestAlpha)
                 ?.setDuration(210L)
                 ?.setInterpolator(easeOut)
+                ?.withEndAction {
+                    if (!swipingCard && !animatingDeckSwitch && cards.size > 1) {
+                        ensureBackPreviewCard(activeCardIndex + 1)
+                    }
+                }
                 ?.start()
         }
 
-        /** 越过阈值：内容平滑淡出切卡 + 主胶囊轴对齐果冻回弹（保持 HnMaterial 宿主 alpha=1 零旋转防音乐锁屏闪烁）+ 新背板弹出补位 */
+        /** 越过阈值：抽卡推开 + 底层真实通知升至前景 1:1 无感接力主胶囊（全程保持 HnMaterial 宿主 alpha=1 零旋转防音乐锁屏闪烁）+ 新底层预显卡柔和补位 */
         private fun commitDeckCardSwitch(delta: Int) {
             if (cards.size <= 1) {
                 springDeckBackToRest()
@@ -2291,9 +2341,13 @@ private object Island {
             val cap = capsule ?: return
             val content = capsuleContent
             val back = backCapsule ?: return
+            val backContent = backSlot?.root
+            val nextIdx = (activeCardIndex + delta + cards.size) % cards.size
+            ensureBackPreviewCard(nextIdx)
+
             animatingDeckSwitch = true
-            val exitX = if (delta > 0) -dpf(42f) else dpf(42f)
-            val enterContentX = if (delta > 0) dpf(14f) else -dpf(14f)
+            val slideDist = Math.max(cap.width * 0.62f, dpf(132f))
+            val exitX = if (delta > 0) -slideDist else slideDist
 
             back.animate().cancel()
             back.animate()
@@ -2301,15 +2355,21 @@ private object Island {
                 .scaleX(1f)
                 .scaleY(1f)
                 .alpha(1f)
-                .setDuration(115L)
+                .setDuration(135L)
                 .setInterpolator(easeInOut)
                 .start()
+
+            backContent?.animate()?.cancel()
+            backContent?.animate()
+                ?.alpha(1f)
+                ?.setDuration(120L)
+                ?.setInterpolator(easeOut)
+                ?.start()
 
             content?.animate()?.cancel()
             content?.animate()
                 ?.alpha(0f)
-                ?.translationX(if (delta > 0) -dpf(12f) else dpf(12f))
-                ?.setDuration(115L)
+                ?.setDuration(125L)
                 ?.setInterpolator(easeInOut)
                 ?.start()
 
@@ -2318,12 +2378,11 @@ private object Island {
             cap.alpha = 1f
             cap.animate()
                 .translationX(exitX)
-                .scaleX(0.95f)
-                .scaleY(0.93f)
-                .setDuration(115L)
+                .scaleX(0.94f)
+                .scaleY(0.92f)
+                .setDuration(135L)
                 .setInterpolator(easeInOut)
                 .withEndAction {
-                    val nextIdx = (activeCardIndex + delta + cards.size) % cards.size
                     activeCardIndex = nextIdx
                     pinnedCardId = cards[nextIdx].id
                     LockIslandHook.diag(
@@ -2332,42 +2391,36 @@ private object Island {
                     lastSignature = ""
                     renderCurrentCard()
 
-                    // 新主卡无缝承接刚升到前景的背板，带极轻果冻弹性落位（全程保持 cap.alpha=1 零旋转）
+                    // 主胶囊 1:1 像素对齐无感接力刚升至中位的底层卡（肉眼零跳变，全程保持 cap.alpha=1 零旋转）
                     cap.translationX = 0f
                     cap.rotation = 0f
-                    cap.translationY = dpf(1.5f)
-                    cap.scaleX = 0.985f
-                    cap.scaleY = 0.985f
+                    cap.translationY = 0f
+                    cap.scaleX = 0.992f
+                    cap.scaleY = 0.992f
                     cap.alpha = 1f
                     cap.setPullHighlight(0f)
+                    content?.let { c ->
+                        c.animate().cancel()
+                        c.translationX = 0f
+                        c.alpha = 1f
+                    }
                     cap.animate()
-                        .translationY(0f)
                         .scaleX(1f)
                         .scaleY(1f)
-                        .setDuration(170L)
+                        .setDuration(130L)
                         .setInterpolator(jellyBounce)
                         .withEndAction { animatingDeckSwitch = false }
                         .start()
 
-                    content?.let { c ->
-                        c.animate().cancel()
-                        c.translationX = enterContentX
-                        c.alpha = 0f
-                        c.animate()
-                            .translationX(0f)
-                            .alpha(1f)
-                            .setDuration(155L)
-                            .setInterpolator(easeOut)
-                            .start()
-                    }
-
-                    // 新一张背板从更深层柔和浮出到待命位
+                    // 底层换上再下一张通知预览，从更深层柔和浮出到待命位
                     if (cards.size > 1) {
                         back.visibility = View.VISIBLE
                         back.translationY = dpf(10f)
-                        back.scaleX = 0.85f
-                        back.scaleY = 0.85f
+                        back.scaleX = 0.86f
+                        back.scaleY = 0.86f
                         back.alpha = 0f
+                        backContent?.animate()?.cancel()
+                        backContent?.alpha = backRestContentAlpha
                         back.animate()
                             .translationY(backRestTy())
                             .scaleX(backRestScale)
@@ -2993,18 +3046,18 @@ private object Island {
             )
         }
 
-        private fun applyArtStyle(isMusic: Boolean) {
-            if (lastArtIsMusic == isMusic) {
+        private fun applyArtStyle(slot: CardSlotViews, isMusic: Boolean) {
+            if (slot.lastArtIsMusic == isMusic) {
                 if (isMusic) {
-                    capsuleArt?.setPadding(0, 0, 0, 0)
-                    capsuleArt?.background = null
+                    slot.art.setPadding(0, 0, 0, 0)
+                    slot.art.background = null
                 }
                 return
             }
-            lastArtIsMusic = isMusic
-            val wrap = artWrap ?: return
-            val art = capsuleArt ?: return
-            val ring = artRing ?: return
+            slot.lastArtIsMusic = isMusic
+            val wrap = slot.artWrap
+            val art = slot.art
+            val ring = slot.artRing
             val lp = wrap.layoutParams as? LinearLayout.LayoutParams ?: return
             if (isMusic) {
                 val sz = dp(38)
@@ -3040,6 +3093,155 @@ private object Island {
                 art.invalidateOutline()
                 ring.visibility = View.GONE
             }
+        }
+
+        /** 构建 1:1 像素对齐的胶囊内部排版（主胶囊可交互，底层背板纯展示预览） */
+        private fun buildCardSlotViews(interactive: Boolean): CardSlotViews {
+            val content = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), 0, dp(6), 0)
+                if (!interactive) {
+                    isClickable = false
+                    isFocusable = false
+                    alpha = backRestContentAlpha
+                }
+            }
+
+            val wrap = FrameLayout(ctx).apply {
+                isClickable = interactive
+                isFocusable = false
+                if (interactive) {
+                    setOnClickListener {
+                        haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+                        if (showingMusic) {
+                            LockIslandHook.diag("tap: albumCover -> opening Honor MusicKeyguard")
+                            onEnteringMusicKeyguard()
+                            if (!Island.enterNativeMusicKeyguard()) {
+                                animateExpandToNative()
+                            }
+                        } else {
+                            animateExpandToNative()
+                        }
+                    }
+                }
+            }
+            val art = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                clipToOutline = true
+            }
+            wrap.addView(
+                art,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            val ring = View(ctx).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.TRANSPARENT)
+                    setStroke(Math.max(1, (0.65f * ctx.resources.displayMetrics.density).toInt()), Color.argb(74, 255, 255, 255))
+                }
+            }
+            wrap.addView(
+                ring,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            content.addView(wrap, LinearLayout.LayoutParams(dp(38), dp(38)))
+
+            val texts = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val titleRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val lDot = View(ctx).apply {
+                visibility = View.GONE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.argb(235, 76, 217, 100))
+                }
+            }
+            titleRow.addView(lDot, LinearLayout.LayoutParams(dp(5), dp(5)).apply {
+                rightMargin = dp(4)
+            })
+            val titleTv = label("", 12.5f, medium = true)
+            titleRow.addView(
+                titleTv,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            texts.addView(titleRow)
+
+            val subTv = label("", 10.5f, medium = false).apply {
+                setTextColor(Color.argb(185, 255, 255, 255))
+            }
+            texts.addView(
+                subTv,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+            )
+            content.addView(
+                texts,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(9)
+                    rightMargin = dp(4)
+                }
+            )
+
+            val badgeTv = label("", 10f, medium = true).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    cornerRadius = dpf(9f)
+                    setColor(Color.argb(66, 255, 255, 255))
+                }
+                setPadding(dp(6), dp(3), dp(6), dp(3))
+            }
+            content.addView(badgeTv, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) })
+
+            val ppVec = PlayPauseDrawable(true)
+            val pBtn = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                visibility = View.GONE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.argb(42, 255, 255, 255))
+                }
+                setPadding(dp(9), dp(9), dp(9), dp(9))
+                setImageDrawable(ppVec)
+                isClickable = interactive
+                isFocusable = false
+                if (interactive) {
+                    setOnClickListener {
+                        haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+                        LockIslandHook.diag("tap: playBtn")
+                        togglePlay()
+                    }
+                }
+            }
+            content.addView(pBtn, LinearLayout.LayoutParams(dp(38), dp(38)))
+
+            return CardSlotViews(
+                root = content,
+                artWrap = wrap,
+                art = art,
+                artRing = ring,
+                liveDot = lDot,
+                title = titleTv,
+                sub = subTv,
+                badge = badgeTv,
+                playBtn = pBtn,
+                playPauseVector = ppVec,
+            )
         }
 
         private fun makeRootLayoutParams(host: ViewGroup, heightPx: Int): ViewGroup.LayoutParams = when (host) {
@@ -3101,7 +3303,7 @@ private object Island {
             }
             capsuleHost = cHost
 
-            // 底层背板液态玻璃胶囊
+            // 底层背板胶囊（不上模糊材质防采样串扰，内嵌 1:1 完整镜像排版常驻预显下一条通知）
             val back = LiquidGlassCapsuleView(ctx, isBackDeck = true).apply {
                 visibility = View.GONE
                 scaleX = backRestScale
@@ -3110,6 +3312,15 @@ private object Island {
                 alpha = backRestAlpha
             }
             backCapsule = back
+            val bSlot = buildCardSlotViews(interactive = false)
+            backSlot = bSlot
+            back.addView(
+                bSlot.root,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
             cHost.addView(
                 back,
                 FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, initH).apply {
@@ -3131,132 +3342,13 @@ private object Island {
             }
             capsule = cap
 
-            val content = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(6), 0, dp(6), 0)
-            }
-            capsuleContent = content
-
-            val wrap = FrameLayout(ctx).apply {
-                isClickable = true
-                setOnClickListener {
-                    haptic(HapticFeedbackConstants.CONTEXT_CLICK)
-                    if (showingMusic) {
-                        LockIslandHook.diag("tap: albumCover -> opening Honor MusicKeyguard")
-                        onEnteringMusicKeyguard()
-                        if (!Island.enterNativeMusicKeyguard()) {
-                            animateExpandToNative()
-                        }
-                    } else {
-                        animateExpandToNative()
-                    }
-                }
-            }
-            artWrap = wrap
-            capsuleArt = ImageView(ctx).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                clipToOutline = true
-            }
-            wrap.addView(
-                capsuleArt,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
-            val ring = View(ctx).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.TRANSPARENT)
-                    setStroke(Math.max(1, (0.65f * ctx.resources.displayMetrics.density).toInt()), Color.argb(74, 255, 255, 255))
-                }
-            }
-            artRing = ring
-            wrap.addView(
-                ring,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
-            content.addView(wrap, LinearLayout.LayoutParams(dp(38), dp(38)))
-
-            val texts = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val titleRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            liveDot = View(ctx).apply {
-                visibility = View.GONE
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.argb(235, 76, 217, 100))
-                }
-            }
-            titleRow.addView(liveDot, LinearLayout.LayoutParams(dp(5), dp(5)).apply {
-                rightMargin = dp(4)
-            })
-            capsuleTitle = label("", 12.5f, medium = true)
-            titleRow.addView(
-                capsuleTitle,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            )
-            texts.addView(titleRow)
-
-            capsuleSub = label("", 10.5f, medium = false).apply {
-                setTextColor(Color.argb(185, 255, 255, 255))
-            }
-            texts.addView(
-                capsuleSub,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(2) }
-            )
-            content.addView(
-                texts,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    leftMargin = dp(9)
-                    rightMargin = dp(4)
-                }
-            )
-
-            badge = label("", 10f, medium = true).apply {
-                gravity = Gravity.CENTER
-                background = GradientDrawable().apply {
-                    cornerRadius = dpf(9f)
-                    setColor(Color.argb(66, 255, 255, 255))
-                }
-                setPadding(dp(6), dp(3), dp(6), dp(3))
-            }
-            content.addView(badge, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(6) })
-
-            playBtn = ImageView(ctx).apply {
-                scaleType = ImageView.ScaleType.CENTER_INSIDE
-                visibility = View.GONE
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.argb(42, 255, 255, 255))
-                }
-                setPadding(dp(9), dp(9), dp(9), dp(9))
-                setImageDrawable(playPauseVector)
-                isClickable = true
-                setOnClickListener {
-                    haptic(HapticFeedbackConstants.CONTEXT_CLICK)
-                    LockIslandHook.diag("tap: playBtn")
-                    togglePlay()
-                }
-            }
-            content.addView(playBtn, LinearLayout.LayoutParams(dp(38), dp(38)))
+            val fSlot = buildCardSlotViews(interactive = true)
+            frontSlot = fSlot
+            capsuleContent = fSlot.root
+            artWrap = fSlot.artWrap
 
             cap.addView(
-                content,
+                fSlot.root,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
@@ -3454,21 +3546,21 @@ private object Island {
             return null
         }
 
-        private fun bindMusicArtwork(iv: ImageView?, m: MediaController) {
+        private fun bindMusicArtwork(iv: ImageView?, m: MediaController, updateAccent: Boolean = true) {
             if (iv == null) return
             Island.getNativeAlbumDrawable()?.let { drw ->
                 iv.setImageDrawable(drw)
                 iv.visibility = View.VISIBLE
-                capsule?.setAccentColor(sampleVibrantColor(drw))
+                if (updateAccent) capsule?.setAccentColor(sampleVibrantColor(drw))
                 return
             }
             extractAlbumBitmap(m.metadata)?.let { bmp ->
                 iv.setImageBitmap(bmp)
                 iv.visibility = View.VISIBLE
-                capsule?.setAccentColor(sampleVibrantColor(null, bmp))
+                if (updateAccent) capsule?.setAccentColor(sampleVibrantColor(null, bmp))
                 return
             }
-            setAppIcon(iv, m.packageName)
+            setAppIcon(iv, m.packageName, updateAccent)
         }
 
         private fun isBitmapMonochromeWhite(bmp: Bitmap): Boolean {
@@ -3610,7 +3702,7 @@ private object Island {
             return d
         }
 
-        private fun bindNotificationIcon(iv: ImageView?, item: NotifItem) {
+        private fun bindNotificationIcon(iv: ImageView?, item: NotifItem, updateAccent: Boolean = true) {
             if (iv == null) return
             iv.setPadding(0, 0, 0, 0)
             iv.background = null
@@ -3630,12 +3722,12 @@ private object Island {
                         iv.setPadding(dp(6), dp(6), dp(6), dp(6))
                         iv.setImageBitmap(bmp)
                         iv.visibility = View.VISIBLE
-                        capsule?.setAccentColor(resolvedAccent)
+                        if (updateAccent) capsule?.setAccentColor(resolvedAccent)
                         return
                     }
                     iv.setImageBitmap(bmp)
                     iv.visibility = View.VISIBLE
-                    capsule?.setAccentColor(sampleVibrantColor(null, bmp))
+                    if (updateAccent) capsule?.setAccentColor(sampleVibrantColor(null, bmp))
                     return
                 }
 
@@ -3649,12 +3741,12 @@ private object Island {
                         iv.setPadding(dp(6), dp(6), dp(6), dp(6))
                         iv.setImageDrawable(drw)
                         iv.visibility = View.VISIBLE
-                        capsule?.setAccentColor(resolvedAccent)
+                        if (updateAccent) capsule?.setAccentColor(resolvedAccent)
                         return
                     }
                     iv.setImageDrawable(drw)
                     iv.visibility = View.VISIBLE
-                    capsule?.setAccentColor(sampleVibrantColor(drw))
+                    if (updateAccent) capsule?.setAccentColor(sampleVibrantColor(drw))
                     return
                 }
             }
@@ -3663,7 +3755,7 @@ private object Island {
                 if (large != null) {
                     iv.setImageDrawable(large)
                     iv.visibility = View.VISIBLE
-                    capsule?.setAccentColor(sampleVibrantColor(large))
+                    if (updateAccent) capsule?.setAccentColor(sampleVibrantColor(large))
                     return
                 }
             } catch (_: Throwable) {}
@@ -3680,17 +3772,19 @@ private object Island {
                     small.setTint(Color.WHITE)
                     iv.setImageDrawable(small)
                     iv.visibility = View.VISIBLE
-                    capsule?.setAccentColor(
-                        if (item.sbn.notification.color != 0) item.sbn.notification.color
-                        else Color.WHITE
-                    )
+                    if (updateAccent) {
+                        capsule?.setAccentColor(
+                            if (item.sbn.notification.color != 0) item.sbn.notification.color
+                            else Color.WHITE
+                        )
+                    }
                     return
                 }
             } catch (_: Throwable) {}
-            setAppIcon(iv, item.sbn.packageName)
+            setAppIcon(iv, item.sbn.packageName, updateAccent)
         }
 
-        private fun bindPlayPauseIcon(iv: ImageView?, playing: Boolean) {
+        private fun bindPlayPauseIcon(iv: ImageView?, vector: PlayPauseDrawable, playing: Boolean) {
             if (iv == null) return
             val fg = if (Island.isDarkForeground) Color.argb(235, 24, 24, 28) else Color.argb(245, 255, 255, 255)
             val nativeDrw = Island.getNativePlayPauseDrawable()
@@ -3698,9 +3792,9 @@ private object Island {
                 nativeDrw.setTint(fg)
                 iv.setImageDrawable(nativeDrw)
             } else {
-                playPauseVector.setTintColor(fg)
-                playPauseVector.setPlaying(playing)
-                iv.setImageDrawable(playPauseVector)
+                vector.setTintColor(fg)
+                vector.setPlaying(playing)
+                iv.setImageDrawable(vector)
             }
         }
 
@@ -3989,7 +4083,7 @@ private object Island {
             return list
         }
 
-        private fun bindLiveIcon(iv: ImageView?, live: DynamicLiveItem) {
+        private fun bindLiveIcon(iv: ImageView?, live: DynamicLiveItem, updateAccent: Boolean = true) {
             if (iv == null) return
             iv.setPadding(0, 0, 0, 0)
             iv.background = null
@@ -4000,8 +4094,10 @@ private object Island {
                 if (drw != null) {
                     iv.setImageDrawable(drw)
                     iv.visibility = View.VISIBLE
-                    val aura = if (live.brandColor != 0) live.brandColor else sampleVibrantColor(drw)
-                    capsule?.setAccentColor(aura)
+                    if (updateAccent) {
+                        val aura = if (live.brandColor != 0) live.brandColor else sampleVibrantColor(drw)
+                        capsule?.setAccentColor(aura)
+                    }
                     return
                 }
             } catch (_: Throwable) {}
@@ -4010,15 +4106,17 @@ private object Island {
             extractCardViewIconDrawable(live.cardView)?.let { drw ->
                 iv.setImageDrawable(drw)
                 iv.visibility = View.VISIBLE
-                val aura = if (live.brandColor != 0) live.brandColor else sampleVibrantColor(drw)
-                capsule?.setAccentColor(aura)
+                if (updateAccent) {
+                    val aura = if (live.brandColor != 0) live.brandColor else sampleVibrantColor(drw)
+                    capsule?.setAccentColor(aura)
+                }
                 return
             }
 
             // 3. 兜底使用宿主应用图标
             if (live.pkg.isNotEmpty()) {
-                setAppIcon(iv, live.pkg)
-                if (live.brandColor != 0) capsule?.setAccentColor(live.brandColor)
+                setAppIcon(iv, live.pkg, updateAccent)
+                if (updateAccent && live.brandColor != 0) capsule?.setAccentColor(live.brandColor)
             } else {
                 iv.visibility = View.GONE
             }
@@ -4112,6 +4210,56 @@ private object Island {
             if (v != null && v.visibility != vis) v.visibility = vis
         }
 
+        private fun bindCardToSlot(
+            slot: CardSlotViews,
+            card: IslandCard,
+            cardIndex: Int,
+            total: Int,
+            isFront: Boolean,
+        ) {
+            val multi = total > 1
+            if (card.tier == CardTier.MUSIC && card.media != null) {
+                if (isFront) {
+                    showingMusic = true
+                    activeMediaCtrl = card.media
+                }
+                applyArtStyle(slot, isMusic = true)
+                setVisIfChanged(slot.liveDot, View.GONE)
+                if (slot.title.text?.toString() != card.title) slot.title.text = card.title
+                if (slot.sub.text?.toString() != card.subtitle) slot.sub.text = card.subtitle
+                setVisIfChanged(slot.sub, if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE)
+                bindMusicArtwork(slot.art, card.media, updateAccent = isFront)
+                setVisIfChanged(slot.playBtn, View.VISIBLE)
+                bindPlayPauseIcon(slot.playBtn, slot.playPauseVector, card.playing)
+                setVisIfChanged(slot.badge, View.GONE)
+            } else {
+                if (isFront) {
+                    showingMusic = false
+                    activeMediaCtrl = null
+                }
+                applyArtStyle(slot, isMusic = false)
+                setVisIfChanged(slot.liveDot, if (card.tier == CardTier.LIVE) View.VISIBLE else View.GONE)
+                if (slot.title.text?.toString() != card.title) slot.title.text = card.title
+                if (slot.sub.text?.toString() != card.subtitle) slot.sub.text = card.subtitle
+                setVisIfChanged(slot.sub, if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE)
+                val live = card.live
+                val notif = card.notif
+                when {
+                    live != null -> bindLiveIcon(slot.art, live, updateAccent = isFront)
+                    notif != null -> bindNotificationIcon(slot.art, notif, updateAccent = isFront)
+                    else -> setAppIcon(slot.art, card.pkg, updateAccent = isFront)
+                }
+                setVisIfChanged(slot.playBtn, View.GONE)
+                if (multi) {
+                    val bText = "${cardIndex + 1}/$total"
+                    if (slot.badge.text?.toString() != bText) slot.badge.text = bText
+                    setVisIfChanged(slot.badge, View.VISIBLE)
+                } else {
+                    setVisIfChanged(slot.badge, View.GONE)
+                }
+            }
+        }
+
         private fun renderCurrentCard() {
             if (cards.isEmpty()) return
             if (activeCardIndex >= cards.size) activeCardIndex = 0
@@ -4121,41 +4269,15 @@ private object Island {
             setVisIfChanged(backCapsule, if (multi) View.VISIBLE else View.GONE)
             renderPageDots(cards.size, activeCardIndex)
 
-            if (card.tier == CardTier.MUSIC && card.media != null) {
-                showingMusic = true
-                activeMediaCtrl = card.media
-                applyArtStyle(isMusic = true)
-                setVisIfChanged(liveDot, View.GONE)
-                if (capsuleTitle?.text?.toString() != card.title) capsuleTitle?.text = card.title
-                if (capsuleSub?.text?.toString() != card.subtitle) capsuleSub?.text = card.subtitle
-                setVisIfChanged(capsuleSub, if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE)
-                bindMusicArtwork(capsuleArt, card.media)
-                setVisIfChanged(playBtn, View.VISIBLE)
-                bindPlayPauseIcon(playBtn, card.playing)
-                setVisIfChanged(badge, View.GONE)
+            frontSlot?.let { slot ->
+                bindCardToSlot(slot, card, activeCardIndex, cards.size, isFront = true)
+            }
+
+            if (multi) {
+                ensureBackPreviewCard(activeCardIndex + 1)
             } else {
-                showingMusic = false
-                activeMediaCtrl = null
-                applyArtStyle(isMusic = false)
-                setVisIfChanged(liveDot, if (card.tier == CardTier.LIVE) View.VISIBLE else View.GONE)
-                if (capsuleTitle?.text?.toString() != card.title) capsuleTitle?.text = card.title
-                if (capsuleSub?.text?.toString() != card.subtitle) capsuleSub?.text = card.subtitle
-                setVisIfChanged(capsuleSub, if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE)
-                val live = card.live
-                val notif = card.notif
-                when {
-                    live != null -> bindLiveIcon(capsuleArt, live)
-                    notif != null -> bindNotificationIcon(capsuleArt, notif)
-                    else -> setAppIcon(capsuleArt, card.pkg)
-                }
-                setVisIfChanged(playBtn, View.GONE)
-                if (multi) {
-                    val bText = "${activeCardIndex + 1}/${cards.size}"
-                    if (badge?.text?.toString() != bText) badge?.text = bText
-                    setVisIfChanged(badge, View.VISIBLE)
-                } else {
-                    setVisIfChanged(badge, View.GONE)
-                }
+                backPreviewIndex = -1
+                backPreviewSig = ""
             }
         }
 
@@ -4234,12 +4356,17 @@ private object Island {
                 logStateIfChanged(true, liveCount, normalCount, hasMedia)
 
                 val curCard = nonMusicCards[activeCardIndex]
+                val nextCard = if (nonMusicCards.size > 1) nonMusicCards[(activeCardIndex + 1) % nonMusicCards.size] else null
                 val sig = buildString {
                     append("mk|").append(activeCardIndex).append('/').append(nonMusicCards.size).append('|')
                     append(curCard.id).append('|').append(curCard.tier).append('|')
                     append(curCard.title).append('|').append(curCard.subtitle).append('|')
                     append(curCard.secret)
+                    if (nextCard != null) {
+                        append("|next:").append(nextCard.id).append('|').append(nextCard.title).append('|').append(nextCard.subtitle)
+                    }
                 }
+                if (swipingCard || animatingDeckSwitch) return
                 if (sig == lastSignature) return
                 lastSignature = sig
                 renderCurrentCard()
@@ -4294,19 +4421,25 @@ private object Island {
             logStateIfChanged(true, liveCount, normalCount, hasMedia)
 
             val curCard = allCards[activeCardIndex]
+            val nextCard = if (allCards.size > 1) allCards[(activeCardIndex + 1) % allCards.size] else null
             val sig = buildString {
                 append(activeCardIndex).append('/').append(allCards.size).append('|')
                 append(curCard.id).append('|').append(curCard.tier).append('|')
                 append(curCard.title).append('|').append(curCard.subtitle).append('|')
                 append(curCard.playing).append('|').append(curCard.secret)
+                if (nextCard != null) {
+                    append("|next:").append(nextCard.id).append('|').append(nextCard.title).append('|')
+                        .append(nextCard.subtitle).append('|').append(nextCard.playing)
+                }
             }
+            if (swipingCard || animatingDeckSwitch) return
             if (sig == lastSignature) return
             lastSignature = sig
 
             renderCurrentCard()
         }
 
-        private fun setAppIcon(iv: ImageView?, pkg: String) {
+        private fun setAppIcon(iv: ImageView?, pkg: String, updateAccent: Boolean = true) {
             if (iv == null) return
             iv.setPadding(0, 0, 0, 0)
             iv.background = null
@@ -4314,7 +4447,7 @@ private object Island {
                 val drw = ctx.packageManager.getApplicationIcon(pkg)
                 iv.setImageDrawable(drw)
                 iv.visibility = View.VISIBLE
-                capsule?.setAccentColor(sampleVibrantColor(drw))
+                if (updateAccent) capsule?.setAccentColor(sampleVibrantColor(drw))
             } catch (_: Throwable) {
                 iv.visibility = View.GONE
             }

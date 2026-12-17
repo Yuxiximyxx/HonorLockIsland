@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.yuxiximyxx.lockisland"
         minSdk = 34
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.6.4"
+        versionCode = 21
+        versionName = "0.6.5"
     }
     signingConfigs {
         create("release") {
