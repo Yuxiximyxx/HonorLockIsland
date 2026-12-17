@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun writeStamp(context: Context, cfg: Config.Cfg) {
+    val payload = Config.format(cfg, System.currentTimeMillis()).toByteArray()
     try {
         val resolver = context.contentResolver
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
@@ -59,22 +60,26 @@ private fun writeStamp(context: Context, cfg: Config.Cfg) {
             put(MediaStore.Downloads.MIME_TYPE, "text/plain")
         }
         var uri: Uri? = null
-        resolver.query(collection, arrayOf(MediaStore.Downloads._ID),
+        resolver.query(
+            collection, arrayOf(MediaStore.Downloads._ID),
             "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
-            arrayOf(Config.STAMP_NAME, Config.REL_DIR + "/"), null)?.use { c ->
+            arrayOf(Config.STAMP_NAME, Config.REL_DIR + "/"), null
+        )?.use { c ->
             if (c.moveToFirst()) {
                 uri = Uri.withAppendedPath(collection, c.getLong(0).toString())
             }
         }
         if (uri == null) uri = resolver.insert(collection, values)
-        uri?.let {
-            resolver.openOutputStream(it, "wt")?.use { out ->
-                out.write(Config.format(cfg, System.currentTimeMillis()).toByteArray())
-            }
+        if (uri != null) {
+            resolver.openOutputStream(uri, "wt")?.use { out -> out.write(payload) }
+            return
         }
-    } catch (t: Throwable) {
-        // 写失败不崩设置页；SystemUI 侧读不到时用默认配置
-    }
+    } catch (_: Throwable) {}
+    // 回落直写（兼容已授存储权限场景）
+    try {
+        Config.BASE_DIR.mkdirs()
+        Config.STAMP_FILE.writeBytes(payload)
+    } catch (_: Throwable) {}
 }
 
 @Composable
@@ -84,14 +89,27 @@ private fun SettingsScreen() {
     var enabled by remember { mutableStateOf(prefs.getBoolean("enabled", true)) }
     var hideOriginal by remember { mutableStateOf(prefs.getBoolean("hideOriginal", true)) }
     var musicPriority by remember { mutableStateOf(prefs.getBoolean("musicPriority", true)) }
+    var disableFingerprintAvoidance by remember {
+        mutableStateOf(prefs.getBoolean("disableFingerprintAvoidance", true))
+    }
 
     fun save() {
         prefs.edit()
             .putBoolean("enabled", enabled)
             .putBoolean("hideOriginal", hideOriginal)
             .putBoolean("musicPriority", musicPriority)
+            .putBoolean("disableFingerprintAvoidance", disableFingerprintAvoidance)
             .apply()
-        writeStamp(context, Config.Cfg(enabled, hideOriginal, musicPriority, false))
+        writeStamp(
+            context,
+            Config.Cfg(
+                enabled = enabled,
+                hideOriginal = hideOriginal,
+                musicPriority = musicPriority,
+                shortcuts = false,
+                disableFingerprintAvoidance = disableFingerprintAvoidance,
+            )
+        )
     }
 
     Scaffold(topBar = { SmallTopAppBar(title = "荣耀锁屏岛") }) { padding ->
@@ -104,21 +122,27 @@ private fun SettingsScreen() {
             Card {
                 SuperSwitch(
                     title = "启用锁屏岛",
-                    summary = "锁屏通知收纳到底部胶囊，点按展开列表。作用域勾选系统界面后强停一次生效",
+                    summary = "锁屏通知收纳到底部胶囊，左右滑动切换多条，点按展开原厂通知。作用域勾选系统界面后强停一次生效",
                     checked = enabled,
                     onCheckedChange = { enabled = it; save() },
                 )
                 SuperSwitch(
                     title = "隐藏原锁屏通知列表",
-                    summary = "开：通知只在岛里显示；关：原列表与岛并存（回退）",
+                    summary = "开：收起态仅显示锁屏岛，点按展开原列表；关：原列表与岛并存（回退）",
                     checked = hideOriginal,
                     onCheckedChange = { hideOriginal = it; save() },
                 )
                 SuperSwitch(
                     title = "音乐优先占岛",
-                    summary = "有媒体播放时胶囊显示曲目与播放/暂停，通知计数在右侧",
+                    summary = "展示优先级：音乐通知 > 实况通知 > 普通通知；点击音乐封面直达荣耀音乐锁屏",
                     checked = musicPriority,
                     onCheckedChange = { musicPriority = it; save() },
+                )
+                SuperSwitch(
+                    title = "关闭锁屏指纹避让",
+                    summary = "开：统一解除锁屏通知、锁屏时钟位置与主题锁屏编辑器（需在 LSPosed 勾选「主题编辑」）的指纹避让，不影响屏下指纹解锁；关：恢复系统默认",
+                    checked = disableFingerprintAvoidance,
+                    onCheckedChange = { disableFingerprintAvoidance = it; save() },
                 )
             }
             Spacer(Modifier.height(12.dp))
@@ -128,7 +152,7 @@ private fun SettingsScreen() {
                     Text("版本 ${BuildConfig.VERSION_NAME}", fontSize = 15.sp)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "探针日志在 Download/lockisland_probe.log。通知内容遵循系统锁屏隐私设置。",
+                        "探针日志在 Download/lockisland_probe.log。通知内容遵循系统锁屏隐私与人脸解锁状态。",
                         fontSize = 13.sp,
                     )
                 }
