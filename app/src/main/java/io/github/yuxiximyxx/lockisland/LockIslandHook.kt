@@ -46,6 +46,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RelativeLayout
 import android.widget.TextView
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -713,8 +714,9 @@ private class LiquidGlassCapsuleView(
     private var auraColor = Color.WHITE
     private var backplaneColor = Island.nativeBackplaneColor
     private var darkForeground = Island.isDarkForeground
-    // 原生玻璃等级：0=未启用 1=KeyguardBlurUtils 2=ViewBlur.blurIconBackground(与手电筒/相机按钮100%同源，自带EdgeLight)
+    // 原生玻璃等级：0=未启用 1=KeyguardBlurUtils 2=ViewBlur同参layerBackdrop液态玻璃（自带EdgeLight，无窗口层闪烁冲突）
     private var nativeBlurMode = 0
+    private var nativeBlurSig = ""
     private var glowAnim: ValueAnimator? = null
     private var auraAnim: ValueAnimator? = null
     private var lastW = 0
@@ -749,11 +751,14 @@ private class LiquidGlassCapsuleView(
         }
     }
 
-    fun refreshNativeBlur() {
+    fun refreshNativeBlur(force: Boolean = false) {
         // 背板不上材质：垫在主胶囊正后方，上了会被主胶囊采进 backdrop（采样红线）
         if (isBackDeck) return
-        if (height > 0) {
+        if (width > 0 && height > 0) {
+            val sig = "${width}x$height"
+            if (!force && sig == nativeBlurSig && nativeBlurMode != 0) return
             nativeBlurMode = Island.applyNativeGlassBlur(context, this, height / 2)
+            if (nativeBlurMode != 0) nativeBlurSig = sig
             rebuildFallbackShaders(width, height)
             invalidate()
         }
@@ -840,8 +845,12 @@ private class LiquidGlassCapsuleView(
         super.onSizeChanged(w, h, oldw, oldh)
         lastW = w
         lastH = h
-        if (h > 0 && !isBackDeck) {
-            nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
+        if (w > 0 && h > 0 && !isBackDeck) {
+            val sig = "${w}x$h"
+            if (sig != nativeBlurSig || nativeBlurMode == 0) {
+                nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
+                if (nativeBlurMode != 0) nativeBlurSig = sig
+            }
         }
         rebuildFallbackShaders(w, h)
         if (!isBackDeck && nativeBlurMode == 0 && w > 0 && h > 0) post { applySystemGlass() }
@@ -850,8 +859,13 @@ private class LiquidGlassCapsuleView(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         if (!isBackDeck) post {
-            if (height > 0) nativeBlurMode =
-                Island.applyNativeGlassBlur(context, this, height / 2)
+            if (width > 0 && height > 0) {
+                val sig = "${width}x$height"
+                if (sig != nativeBlurSig || nativeBlurMode == 0) {
+                    nativeBlurMode = Island.applyNativeGlassBlur(context, this, height / 2)
+                    if (nativeBlurMode != 0) nativeBlurSig = sig
+                }
+            }
             if (nativeBlurMode == 0) applySystemGlass() else {
                 rebuildFallbackShaders(width, height); invalidate()
             }
@@ -860,6 +874,7 @@ private class LiquidGlassCapsuleView(
 
     override fun onDetachedFromWindow() {
         // 材质绑在窗口图层上，脱离后重挂要重新下发
+        nativeBlurSig = ""
         glassSig = ""
         super.onDetachedFromWindow()
     }
@@ -979,8 +994,13 @@ private class LiquidGlassCapsuleView(
         if (w <= 0 || h <= 0) return
         if (w != lastW || h != lastH) {
             lastW = w; lastH = h
-            if (!isBackDeck) nativeBlurMode =
-                Island.applyNativeGlassBlur(context, this, h / 2)
+            if (!isBackDeck) {
+                val sig = "${w}x$h"
+                if (sig != nativeBlurSig || nativeBlurMode == 0) {
+                    nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
+                    if (nativeBlurMode != 0) nativeBlurSig = sig
+                }
+            }
             rebuildFallbackShaders(w, h)
             if (!isBackDeck && nativeBlurMode == 0) post { applySystemGlass() }
         }
@@ -1152,6 +1172,51 @@ private class PlayPauseDrawable(private var playing: Boolean) : Drawable() {
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
+/** 零 requestLayout 自绘页码点：切卡只调 invalidate()，避免触发全窗口重排惊动音乐锁屏布局/流光层 */
+private class PageDotsView(context: Context) : View(context) {
+    private val density = context.resources.displayMetrics.density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val rect = RectF()
+    private var total = 0
+    private var active = 0
+    private var darkFg = false
+
+    fun update(newTotal: Int, newActive: Int, isDarkFg: Boolean) {
+        if (total == newTotal && active == newActive && darkFg == isDarkFg) return
+        total = newTotal
+        active = newActive
+        darkFg = isDarkFg
+        val targetVis = if (total > 1) VISIBLE else GONE
+        if (visibility != targetVis) visibility = targetVis
+        if (total > 1) invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (total <= 1 || width <= 0 || height <= 0) return
+        val maxDots = Math.min(total, 5)
+        val mappedActive = if (total <= 5) active.coerceIn(0, maxDots - 1)
+        else ((active * (maxDots - 1)) / (total - 1)).coerceIn(0, maxDots - 1)
+        val activeColor = if (darkFg) Color.argb(216, 24, 24, 28) else Color.argb(232, 255, 255, 255)
+        val idleColor = if (darkFg) Color.argb(72, 24, 24, 28) else Color.argb(92, 255, 255, 255)
+        val activeW = 8f * density
+        val idleW = 3f * density
+        val dotH = 3f * density
+        val gap = 3f * density
+        val radius = dotH / 2f
+        val totalW = activeW + (maxDots - 1) * idleW + (maxDots - 1) * gap
+        var x = (width - totalW) / 2f
+        val top = (height - dotH) / 2f
+        for (i in 0 until maxDots) {
+            val isCur = i == mappedActive
+            val w = if (isCur) activeW else idleW
+            paint.color = if (isCur) activeColor else idleColor
+            rect.set(x, top, x + w, top + dotH)
+            canvas.drawRoundRect(rect, radius, radius, paint)
+            x += w + gap
+        }
+    }
+}
+
 private object Island {
     private val controllers = WeakHashMap<ViewGroup, Controller>()
     private val sbnFieldCache = ConcurrentHashMap<Class<*>, List<Field>>()
@@ -1200,8 +1265,10 @@ private object Island {
 
     /**
      * 主胶囊原生玻璃下发：
-     * - 返回 2：成功调用 ViewBlur.blurIconBackground（荣耀 MagicOS 11 锁屏快捷钮 100% 同款 HnMaterial 液态玻璃，
-     *   自带 brightness=0.08 + ViewBlur.multiColor + EdgeLightParamEx，避免旧版 0x3FA6A6A6 灰罩压暗）；
+     * - 返回 2：按荣耀 MagicOS 11 ViewBlur.blurIconBackground 100% 同款液态玻璃参数自建 HnMaterial，
+     *   但 HnMaterialOpt 改走 setLayerBackdrop(true)（不走 ViewBlur 原厂的 setLayer(true) 窗口级图层模糊），
+     *   既保留手电筒/相机同款透亮暖玻璃与 EdgeLight，又彻底避免与音乐锁屏 HnMediaContainerView 下半部分
+     *   HnFlowingLightEffect.applyLayerMode 硬件层产生合成闪烁；
      * - 返回 1：回退 KeyguardBlurUtils.drawBlurEffect 原生 GPU 毛玻璃；
      * - 返回 0：未启用，交由 applySystemGlass() 走 HnMaterial/区域模糊回退。
      */
@@ -1214,46 +1281,89 @@ private object Island {
             } catch (_: Throwable) { false }
             if (!open) return 0
 
-            // 首选：与手电筒/相机按钮完全同源的 ViewBlur.blurIconBackground
+            // 首选：与手电筒/相机按钮完全同参数的 HnMaterial 液态玻璃 + layerBackdrop（防音乐播控下半部分流光闪烁）
             try {
                 val enableGlass = try {
                     XposedHelpers.callStaticMethod(blurCls, "isEnableGlass", ctx) as? Boolean ?: false
                 } catch (_: Throwable) { false }
                 if (enableGlass && view.height > 0) {
-                    val viewBlurCls = XposedHelpers.findClass(LockIslandHook.VIEW_BLUR_CLASS, cl)
-                    val radius = try {
-                        XposedHelpers.callStaticMethod(blurCls, "getRadiusFromDegree") as? Float ?: 10f
-                    } catch (_: Throwable) { 10f }
-                    val sat = try {
-                        XposedHelpers.callStaticMethod(blurCls, "getSaturationFromDegree") as? Float ?: 1.3f
-                    } catch (_: Throwable) { 1.3f }
-                    @Suppress("UNCHECKED_CAST")
-                    val shapeEnum = XposedHelpers.findClass(
-                        "com.hihonor.android.graphics.material.atomiceffect.ShapeParamEx\$Shape",
-                        cl
-                    ) as Class<out Enum<*>>
-                    val rrect = java.lang.Enum.valueOf(shapeEnum, "RRect")
-                    val method = viewBlurCls.getMethod(
-                        "blurIconBackground",
-                        Bitmap::class.java,
-                        View::class.java,
+                    val mPkg = "com.hihonor.android.graphics.material."
+                    val aPkg = mPkg + "atomiceffect."
+                    try {
+                        val viewBlurCls = XposedHelpers.findClass(LockIslandHook.VIEW_BLUR_CLASS, cl)
+                        XposedHelpers.callStaticMethod(viewBlurCls, "removeBlur", view)
+                    } catch (_: Throwable) {}
+
+                    val factoryCls = XposedHelpers.findClass(mPkg + "HnMaterialFactory", cl)
+                    val mat = XposedHelpers.callStaticMethod(factoryCls, "createMaterial", 2)
+                    val isLiquid = try {
+                        XposedHelpers.callStaticMethod(blurCls, "isLiquidGlassType", ctx) as? Boolean ?: true
+                    } catch (_: Throwable) { true }
+                    if (isLiquid) {
+                        val glassCls = XposedHelpers.findClass(aPkg + "GlassParamEx", cl)
+                        val glass = glassCls.getConstructor(
+                            Int::class.javaPrimitiveType,
+                            Float::class.javaPrimitiveType,
+                            Float::class.javaPrimitiveType,
+                        ).newInstance(0, 0f, 0.2f)
+                        XposedHelpers.callMethod(glass, "setDepth", 0.5f)
+                        XposedHelpers.callMethod(glass, "setDispersion", 0.3f)
+                        XposedHelpers.callMethod(glass, "setThickness", 6.0f)
+                        XposedHelpers.callMethod(mat, "setGlassParamEx", glass)
+                    }
+
+                    val blurParamCls = XposedHelpers.findClass(aPkg + "BlurParamEx", cl)
+                    val blurParam = blurParamCls.getConstructor(
                         Float::class.javaPrimitiveType,
                         Float::class.javaPrimitiveType,
-                        Boolean::class.javaPrimitiveType,
-                        Boolean::class.javaPrimitiveType,
-                        Boolean::class.javaPrimitiveType,
-                        shapeEnum,
+                        Float::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                    ).newInstance(10f, 1.3f, 0f, 2)
+                    XposedHelpers.callMethod(blurParam, "setBrightnessParams", 0.08f, 0.08f, 0.08f, 0.08f)
+                    XposedHelpers.callMethod(
+                        blurParam,
+                        "setMultiMaskColors",
+                        intArrayOf(0x00FFFFFF, 0x00FFFFFF),
+                        arrayOf(BlendMode.SRC_OVER, BlendMode.PLUS),
                     )
-                    method.invoke(null, null, view, radius, sat, true, false, true, rrect)
-                    val gSig = "viewblur:${view.width}x${view.height}"
+                    XposedHelpers.callMethod(mat, "setBlurParamEx", blurParam)
+
+                    val shapeCls = XposedHelpers.findClass(aPkg + "ShapeParamEx", cl)
+                    @Suppress("UNCHECKED_CAST")
+                    val shapeEnum = XposedHelpers.findClass(aPkg + "ShapeParamEx\$Shape", cl) as Class<out Enum<*>>
+                    val shape = shapeCls.getConstructor(shapeEnum, Float::class.javaPrimitiveType)
+                        .newInstance(java.lang.Enum.valueOf(shapeEnum, "RRect"), view.height / 2f)
+                    XposedHelpers.callMethod(mat, "setShapeParamEx", shape)
+
+                    val edgeCls = XposedHelpers.findClass(aPkg + "EdgeLightParamEx", cl)
+                    val edge = edgeCls.getConstructor(
+                        Int::class.javaPrimitiveType,
+                        Float::class.javaPrimitiveType,
+                    ).newInstance(250, 6.0f)
+                    XposedHelpers.callMethod(edge, "setColor", 0x4DFFFFFF)
+                    XposedHelpers.callMethod(mat, "setEdgeLightParamEx", edge)
+
+                    val opt = XposedHelpers.findClass(mPkg + "HnMaterialOpt", cl).getConstructor().newInstance()
+                    try { XposedHelpers.callMethod(opt, "setClearBackground", true) } catch (_: Throwable) {}
+                    XposedHelpers.callMethod(opt, "setLayerBackdrop", true)
+
+                    val mgrCls = XposedHelpers.findClass(mPkg + "HnMaterialManager", cl)
+                    mgrCls.getMethod(
+                        "setHnMaterial",
+                        View::class.java,
+                        XposedHelpers.findClass(mPkg + "HnMaterial", cl),
+                        opt.javaClass,
+                    ).invoke(null, view, mat, opt)
+
+                    val gSig = "viewblur-backdrop:${view.width}x${view.height}"
                     if (lastLoggedGlassSig != gSig) {
                         lastLoggedGlassSig = gSig
-                        LockIslandHook.diag("glass: ViewBlur.blurIconBackground applied (${view.width}x${view.height} r=$radius sat=$sat)")
+                        LockIslandHook.diag("glass: ViewBlur-matched layerBackdrop applied (${view.width}x${view.height})")
                     }
                     return 2
                 }
             } catch (t: Throwable) {
-                LockIslandHook.diag("glass: ViewBlur.blurIconBackground fallback: ${t.message}")
+                LockIslandHook.diag("glass: ViewBlur-matched layerBackdrop fallback: ${t.message}")
             }
 
             // 次选：KeyguardBlurUtils.drawBlurEffect
@@ -1817,9 +1927,10 @@ private object Island {
         private var liveDot: View? = null
         private var badge: TextView? = null
         private var playBtn: ImageView? = null
-        private var pageDots: LinearLayout? = null
+        private var pageDots: PageDotsView? = null
         private val playPauseVector = PlayPauseDrawable(true)
         private var mountedInBottomTools = false
+        private var lastArtIsMusic: Boolean? = null
 
         private var expanded = false
         private var weHidStack = false
@@ -2018,6 +2129,11 @@ private object Island {
                 cap.setPullHighlight(0f)
                 cap.onPressEnd()
             }
+            capsuleContent?.let { content ->
+                content.animate().cancel()
+                content.alpha = 1f
+                content.translationX = 0f
+            }
             backCapsule?.let { back ->
                 back.animate().cancel()
                 back.translationX = 0f
@@ -2062,22 +2178,25 @@ private object Island {
             return true
         }
 
-        /** 左右拖拽：主胶囊液态果冻拉伸/挤压/微倾 + 背板胶囊实时上浮放大顶替上位（单卡亦有橡皮筋形变） */
+        /** 左右拖拽：主胶囊纯轴对齐果冻拉伸 + 内容轻淡 + 背板实时上浮放大（不改带 HnMaterial 主胶囊的 alpha/rotation，避免音乐锁屏流光层闪烁） */
         private fun applyHorizontalJellyDrag(dx: Float) {
             val cap = capsule ?: return
+            val content = capsuleContent
             val back = backCapsule
             val multi = cards.size > 1
             val maxDrag = dpf(110f)
             val progress = (Math.abs(dx) / maxDrag).coerceIn(0f, 1f)
 
             cap.animate().cancel()
+            content?.animate()?.cancel()
             if (multi) {
-                cap.translationX = (dx * 0.68f).coerceIn(-dpf(86f), dpf(86f))
-                cap.rotation = ((dx / dpf(180f)) * 3.5f).coerceIn(-4f, 4f)
-                // 果冻形变：沿拖动方向微微拉长、垂直微压扁
-                cap.scaleX = 1f + 0.048f * progress
-                cap.scaleY = 1f - 0.058f * progress
-                cap.alpha = (1f - 0.28f * progress).coerceIn(0.68f, 1f)
+                cap.translationX = (dx * 0.62f).coerceIn(-dpf(78f), dpf(78f))
+                cap.rotation = 0f
+                cap.alpha = 1f
+                // 轴对齐果冻形变：沿拖动方向微微拉长、垂直微压扁
+                cap.scaleX = 1f + 0.045f * progress
+                cap.scaleY = 1f - 0.052f * progress
+                content?.alpha = (1f - 0.38f * progress).coerceIn(0.62f, 1f)
 
                 if (back != null && back.visibility == View.VISIBLE) {
                     back.animate().cancel()
@@ -2097,6 +2216,8 @@ private object Island {
             } else {
                 // 单卡横向橡皮筋微形变，松手 Q 弹归位
                 cap.translationX = (dx * 0.22f).coerceIn(-dpf(22f), dpf(22f))
+                cap.rotation = 0f
+                cap.alpha = 1f
                 cap.scaleX = 1f + 0.035f * progress
                 cap.scaleY = 1f - 0.035f * progress
             }
@@ -2145,6 +2266,12 @@ private object Island {
                     .setInterpolator(jellyBounce)
                     .start()
             }
+            capsuleContent?.animate()
+                ?.alpha(1f)
+                ?.translationX(0f)
+                ?.setDuration(180L)
+                ?.setInterpolator(easeOut)
+                ?.start()
             backCapsule?.animate()
                 ?.translationY(backRestTy())
                 ?.scaleX(backRestScale)
@@ -2155,17 +2282,18 @@ private object Island {
                 ?.start()
         }
 
-        /** 越过阈值：主胶囊滑离淡出 + 背板无缝升至前景接管 + 底层新背板柔和弹出补位 */
+        /** 越过阈值：内容平滑淡出切卡 + 主胶囊轴对齐果冻回弹（保持 HnMaterial 宿主 alpha=1 零旋转防音乐锁屏闪烁）+ 新背板弹出补位 */
         private fun commitDeckCardSwitch(delta: Int) {
             if (cards.size <= 1) {
                 springDeckBackToRest()
                 return
             }
             val cap = capsule ?: return
+            val content = capsuleContent
             val back = backCapsule ?: return
             animatingDeckSwitch = true
-            val exitX = if (delta > 0) -dpf(80f) else dpf(80f)
-            val exitRot = if (delta > 0) -4.2f else 4.2f
+            val exitX = if (delta > 0) -dpf(42f) else dpf(42f)
+            val enterContentX = if (delta > 0) dpf(14f) else -dpf(14f)
 
             back.animate().cancel()
             back.animate()
@@ -2173,18 +2301,26 @@ private object Island {
                 .scaleX(1f)
                 .scaleY(1f)
                 .alpha(1f)
-                .setDuration(125L)
+                .setDuration(115L)
                 .setInterpolator(easeInOut)
                 .start()
 
+            content?.animate()?.cancel()
+            content?.animate()
+                ?.alpha(0f)
+                ?.translationX(if (delta > 0) -dpf(12f) else dpf(12f))
+                ?.setDuration(115L)
+                ?.setInterpolator(easeInOut)
+                ?.start()
+
             cap.animate().cancel()
+            cap.rotation = 0f
+            cap.alpha = 1f
             cap.animate()
                 .translationX(exitX)
-                .rotation(exitRot)
-                .scaleX(0.92f)
-                .scaleY(0.88f)
-                .alpha(0f)
-                .setDuration(125L)
+                .scaleX(0.95f)
+                .scaleY(0.93f)
+                .setDuration(115L)
                 .setInterpolator(easeInOut)
                 .withEndAction {
                     val nextIdx = (activeCardIndex + delta + cards.size) % cards.size
@@ -2196,7 +2332,7 @@ private object Island {
                     lastSignature = ""
                     renderCurrentCard()
 
-                    // 新主卡无缝承接刚升到前景的背板，带极轻果冻弹性落位
+                    // 新主卡无缝承接刚升到前景的背板，带极轻果冻弹性落位（全程保持 cap.alpha=1 零旋转）
                     cap.translationX = 0f
                     cap.rotation = 0f
                     cap.translationY = dpf(1.5f)
@@ -2212,6 +2348,18 @@ private object Island {
                         .setInterpolator(jellyBounce)
                         .withEndAction { animatingDeckSwitch = false }
                         .start()
+
+                    content?.let { c ->
+                        c.animate().cancel()
+                        c.translationX = enterContentX
+                        c.alpha = 0f
+                        c.animate()
+                            .translationX(0f)
+                            .alpha(1f)
+                            .setDuration(155L)
+                            .setInterpolator(easeOut)
+                            .start()
+                    }
 
                     // 新一张背板从更深层柔和浮出到待命位
                     if (cards.size > 1) {
@@ -2307,17 +2455,18 @@ private object Island {
             if (!islandOwnsTouch) return false
 
             if (action == MotionEvent.ACTION_MOVE) {
-                cap.getLocationOnScreen(tmpLoc)
-                cap.onPressMove(ev.rawX - tmpLoc[0], ev.rawY - tmpLoc[1])
-
                 val dx = ev.rawX - capsuleDownX
                 val dy = ev.rawY - capsuleDownY
                 if (!swipingCard && !pullingExpand) {
+                    cap.getLocationOnScreen(tmpLoc)
+                    cap.onPressMove(ev.rawX - tmpLoc[0], ev.rawY - tmpLoc[1])
                     if (Math.abs(dx) > touchSlop && Math.abs(dx) > Math.abs(dy) * 1.15f) {
                         swipingCard = true
+                        cap.onPressEnd()
                         dispatchCancelToRoot(r, ev)
                     } else if (dy < -touchSlop && Math.abs(dy) > Math.abs(dx) * 1.15f) {
                         pullingExpand = true
+                        cap.onPressEnd()
                         dispatchCancelToRoot(r, ev)
                     }
                 }
@@ -2803,6 +2952,27 @@ private object Island {
             hostLp.bottomMargin = bottomMargin
             cHost.layoutParams = hostLp
 
+            // 紧贴底部的容器高度，绝不向上覆盖音乐播控卡片区域
+            val rootH = bottomMargin + btnH + extraStackSpace + dp(28)
+            root?.let { r ->
+                when (val rLp = r.layoutParams) {
+                    is RelativeLayout.LayoutParams -> {
+                        if (rLp.height != rootH) {
+                            rLp.height = rootH
+                            rLp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
+                            r.layoutParams = rLp
+                        }
+                    }
+                    is FrameLayout.LayoutParams -> {
+                        if (rLp.height != rootH) {
+                            rLp.height = rootH
+                            rLp.gravity = Gravity.BOTTOM
+                            r.layoutParams = rLp
+                        }
+                    }
+                }
+            }
+
             (cap.layoutParams as? FrameLayout.LayoutParams)?.let { capLp ->
                 capLp.height = btnH
                 cap.layoutParams = capLp
@@ -2813,7 +2983,7 @@ private object Island {
             }
             Island.seedColorsFromShortcut(rightShortcut ?: leftShortcut)
             applyAdaptiveAppearance()
-            cap.refreshNativeBlur()
+            cap.refreshNativeBlur(force = true)
             back.refreshNativeBlur()
             resetDeckRestState()
 
@@ -2824,6 +2994,14 @@ private object Island {
         }
 
         private fun applyArtStyle(isMusic: Boolean) {
+            if (lastArtIsMusic == isMusic) {
+                if (isMusic) {
+                    capsuleArt?.setPadding(0, 0, 0, 0)
+                    capsuleArt?.background = null
+                }
+                return
+            }
+            lastArtIsMusic = isMusic
             val wrap = artWrap ?: return
             val art = capsuleArt ?: return
             val ring = artRing ?: return
@@ -2864,6 +3042,25 @@ private object Island {
             }
         }
 
+        private fun makeRootLayoutParams(host: ViewGroup, heightPx: Int): ViewGroup.LayoutParams = when (host) {
+            is RelativeLayout -> RelativeLayout.LayoutParams(
+                RelativeLayout.LayoutParams.MATCH_PARENT,
+                heightPx
+            ).apply {
+                addRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
+            }
+            is FrameLayout -> FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                heightPx
+            ).apply {
+                gravity = Gravity.BOTTOM
+            }
+            else -> ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
         private fun ensureRoot(): FrameLayout? {
             root?.let { existing ->
                 if (existing.parent != null) {
@@ -2874,13 +3071,7 @@ private object Island {
                             val toolsHost = leftShortcut?.parent as? ViewGroup
                             if (toolsHost != null && toolsHost !== existing.parent) {
                                 (existing.parent as? ViewGroup)?.removeView(existing)
-                                toolsHost.addView(
-                                    existing,
-                                    ViewGroup.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT
-                                    )
-                                )
+                                toolsHost.addView(existing, makeRootLayoutParams(toolsHost, dp(120)))
                                 mountedInBottomTools = true
                                 shortcutSynced = false
                             }
@@ -3072,19 +3263,14 @@ private object Island {
                 )
             )
 
-            pageDots = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
+            pageDots = PageDotsView(ctx).apply {
                 visibility = View.GONE
             }
             cap.addView(
                 pageDots,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
+                FrameLayout.LayoutParams(dp(44), dp(5)).apply {
                     gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                    bottomMargin = dp(3)
+                    bottomMargin = dp(2)
                 }
             )
 
@@ -3100,10 +3286,7 @@ private object Island {
             ).apply {
                 gravity = Gravity.BOTTOM; leftMargin = dp(84); rightMargin = dp(84); bottomMargin = dp(26)
             })
-            mountHost.addView(
-                r,
-                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            )
+            mountHost.addView(r, makeRootLayoutParams(mountHost, initH + dp(60)))
             LockIslandHook.diag("probe: root mounted into ${mountHost.javaClass.simpleName} (inBottomTools=$mountedInBottomTools)")
             root = r
             Island.seedColorsFromShortcut(rightShortcut)
@@ -3288,63 +3471,88 @@ private object Island {
             setAppIcon(iv, m.packageName)
         }
 
-        private fun isDrawableMonochromeWhite(drawable: Drawable): Boolean {
-            val bmp = try {
-                val b = Bitmap.createBitmap(12, 12, Bitmap.Config.ARGB_8888)
-                val c = Canvas(b)
-                val old = drawable.copyBounds()
-                drawable.setBounds(0, 0, 12, 12)
-                drawable.draw(c)
-                drawable.bounds = old
-                b
-            } catch (_: Throwable) { return false }
+        private fun isBitmapMonochromeWhite(bmp: Bitmap): Boolean {
             return try {
                 var visiblePx = 0
                 var colorfulPx = 0
                 var brightPx = 0
                 val hsv = FloatArray(3)
-                for (y in 0 until bmp.height) {
-                    for (x in 0 until bmp.width) {
+                val stepX = Math.max(1, bmp.width / 16)
+                val stepY = Math.max(1, bmp.height / 16)
+                var y = 0
+                while (y < bmp.height) {
+                    var x = 0
+                    while (x < bmp.width) {
                         val px = bmp.getPixel(x, y)
-                        if (Color.alpha(px) < 100) continue
-                        visiblePx++
-                        Color.colorToHSV(px, hsv)
-                        if (hsv[1] >= 0.22f) colorfulPx++
-                        if (hsv[2] >= 0.72f) brightPx++
+                        if (Color.alpha(px) >= 100) {
+                            visiblePx++
+                            Color.colorToHSV(px, hsv)
+                            if (hsv[1] >= 0.20f) colorfulPx++
+                            if (hsv[2] >= 0.72f) brightPx++
+                        }
+                        x += stepX
                     }
+                    y += stepY
                 }
                 visiblePx > 0 && colorfulPx == 0 && brightPx >= visiblePx * 0.7f
-            } catch (_: Throwable) {
-                false
+            } catch (_: Throwable) { false }
+        }
+
+        private fun isDrawableMonochromeWhite(drawable: Drawable): Boolean {
+            val bmp = try {
+                val b = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+                val c = Canvas(b)
+                val old = drawable.copyBounds()
+                drawable.setBounds(0, 0, 16, 16)
+                drawable.draw(c)
+                drawable.bounds = old
+                b
+            } catch (_: Throwable) { return false }
+            return try {
+                isBitmapMonochromeWhite(bmp)
             } finally {
                 try { bmp.recycle() } catch (_: Throwable) {}
             }
         }
 
-        private fun extractRowIconWithBg(row: View?): Pair<Drawable, Drawable?>? {
-            if (row == null) return null
-            var visibleMatch: Pair<Drawable, Drawable?>? = null
-            var anyMatch: Pair<Drawable, Drawable?>? = null
-            fun pickBg(v: View): Drawable? {
-                val own = v.background?.constantState?.newDrawable()?.mutate()
-                if (own != null) return own
-                val parent = v.parent as? View
-                if (parent != null && parent.width in dp(20)..dp(56) && parent.height in dp(20)..dp(56)) {
-                    return parent.background?.constantState?.newDrawable()?.mutate()
+        private fun bitmapHasVisibleContent(bmp: Bitmap): Boolean {
+            return try {
+                val stepX = Math.max(1, bmp.width / 12)
+                val stepY = Math.max(1, bmp.height / 12)
+                var y = 0
+                while (y < bmp.height) {
+                    var x = 0
+                    while (x < bmp.width) {
+                        if (Color.alpha(bmp.getPixel(x, y)) >= 40) return true
+                        x += stepX
+                    }
+                    y += stepY
                 }
-                return null
-            }
+                false
+            } catch (_: Throwable) { false }
+        }
+
+        private fun readOriginalIconColor(v: ImageView): Int {
+            return try {
+                val c = XposedHelpers.callMethod(v, "getOriginalIconColor") as? Int ?: 0
+                // CachingIconView.COLOR_DEFAULT == 1
+                if (c == 0 || c == 1 || c == Color.WHITE || Color.alpha(c) < 60) 0 else c
+            } catch (_: Throwable) { 0 }
+        }
+
+        private fun findRowIconView(row: View?): ImageView? {
+            if (row == null) return null
+            var visibleMatch: ImageView? = null
+            var anyMatch: ImageView? = null
             fun walk(v: View, branchVisible: Boolean) {
                 if (visibleMatch != null) return
                 val curVis = branchVisible && v.visibility == View.VISIBLE
                 if (v is ImageView && v.id == android.R.id.icon && v.drawable != null) {
-                    val d = v.drawable.constantState?.newDrawable()?.mutate() ?: v.drawable
-                    val pair = Pair(d, pickBg(v))
                     if (curVis) {
-                        visibleMatch = pair
+                        visibleMatch = v
                         return
                     } else if (anyMatch == null) {
-                        anyMatch = pair
+                        anyMatch = v
                     }
                 }
                 if (v is ViewGroup) {
@@ -3359,37 +3567,96 @@ private object Island {
             return visibleMatch ?: anyMatch
         }
 
+        /** 像素级直采原厂通知图标 View（原样保留 backgroundTintList / ColorFilter / padding / imageTintList，零失真） */
+        private fun captureIconViewBitmap(iconView: ImageView): Bitmap? {
+            var target: View = iconView
+            if (iconView.background == null && iconView.alpha > 0.9f) {
+                val p = iconView.parent as? ViewGroup
+                if (p != null && p.background != null &&
+                    p.width in dp(20)..dp(52) && p.height in dp(20)..dp(52) &&
+                    Math.abs(p.width - p.height) <= dp(4)
+                ) {
+                    var visChildren = 0
+                    for (i in 0 until p.childCount) {
+                        if (p.getChildAt(i).visibility == View.VISIBLE) visChildren++
+                    }
+                    if (visChildren <= 1) target = p
+                }
+            }
+            val tw = target.width
+            val th = target.height
+            if (tw <= 0 || th <= 0) return null
+            val outSz = dp(36).coerceAtLeast(36)
+            return try {
+                val bmp = Bitmap.createBitmap(outSz, outSz, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                canvas.scale(outSz.toFloat() / tw.toFloat(), outSz.toFloat() / th.toFloat())
+                target.draw(canvas)
+                if (bitmapHasVisibleContent(bmp)) bmp else {
+                    bmp.recycle()
+                    null
+                }
+            } catch (_: Throwable) { null }
+        }
+
+        private fun cloneIconDrawableWithTint(v: ImageView): Drawable? {
+            val src = v.drawable ?: return null
+            val d = src.constantState?.newDrawable()?.mutate() ?: src
+            try {
+                v.colorFilter?.let { d.colorFilter = it }
+                v.imageTintList?.let { d.setTintList(it) }
+                v.imageTintMode?.let { d.setTintMode(it) }
+            } catch (_: Throwable) {}
+            return d
+        }
+
         private fun bindNotificationIcon(iv: ImageView?, item: NotifItem) {
             if (iv == null) return
             iv.setPadding(0, 0, 0, 0)
             iv.background = null
 
-            extractRowIconWithBg(item.rowView)?.let { (drw, rowBg) ->
-                if (rowBg != null) {
-                    iv.background = rowBg
-                    iv.setPadding(dp(5), dp(5), dp(5), dp(5))
-                    iv.setImageDrawable(drw)
-                    iv.visibility = View.VISIBLE
-                    capsule?.setAccentColor(sampleVibrantColor(rowBg))
-                    return
-                }
-                val accent = item.sbn.notification.color
-                if (accent != 0 && isDrawableMonochromeWhite(drw)) {
-                    // 系统单色白图标（如「睡眠」青色底床图标）还原原厂彩色圆角方底
-                    iv.background = GradientDrawable().apply {
-                        cornerRadius = dpf(8f)
-                        setColor(accent)
+            val iconView = findRowIconView(item.rowView)
+            if (iconView != null) {
+                val resolvedAccent = readOriginalIconColor(iconView).takeIf { it != 0 }
+                    ?: item.sbn.notification.color.takeIf { it != 0 && it != Color.WHITE } ?: 0
+
+                // 1. 优先像素级直采已布局的原厂图标（含青色底睡眠图标与全部第三方应用图标，零 tint 丢失/零误加 padding）
+                captureIconViewBitmap(iconView)?.let { bmp ->
+                    if (resolvedAccent != 0 && isBitmapMonochromeWhite(bmp)) {
+                        iv.background = GradientDrawable().apply {
+                            cornerRadius = dpf(8f)
+                            setColor(resolvedAccent)
+                        }
+                        iv.setPadding(dp(6), dp(6), dp(6), dp(6))
+                        iv.setImageBitmap(bmp)
+                        iv.visibility = View.VISIBLE
+                        capsule?.setAccentColor(resolvedAccent)
+                        return
                     }
-                    iv.setPadding(dp(6), dp(6), dp(6), dp(6))
-                    iv.setImageDrawable(drw)
+                    iv.setImageBitmap(bmp)
                     iv.visibility = View.VISIBLE
-                    capsule?.setAccentColor(accent)
+                    capsule?.setAccentColor(sampleVibrantColor(null, bmp))
                     return
                 }
-                iv.setImageDrawable(drw)
-                iv.visibility = View.VISIBLE
-                capsule?.setAccentColor(sampleVibrantColor(drw))
-                return
+
+                // 2. 尚未完成布局时的安全 Drawable 回退（同步保留原厂 ColorFilter/TintList，不扒丢 tint 的 background）
+                cloneIconDrawableWithTint(iconView)?.let { drw ->
+                    if (resolvedAccent != 0 && isDrawableMonochromeWhite(drw)) {
+                        iv.background = GradientDrawable().apply {
+                            cornerRadius = dpf(8f)
+                            setColor(resolvedAccent)
+                        }
+                        iv.setPadding(dp(6), dp(6), dp(6), dp(6))
+                        iv.setImageDrawable(drw)
+                        iv.visibility = View.VISIBLE
+                        capsule?.setAccentColor(resolvedAccent)
+                        return
+                    }
+                    iv.setImageDrawable(drw)
+                    iv.visibility = View.VISIBLE
+                    capsule?.setAccentColor(sampleVibrantColor(drw))
+                    return
+                }
             }
             try {
                 val large = item.sbn.notification.getLargeIcon()?.loadDrawable(ctx)
@@ -3838,32 +4105,11 @@ private object Island {
         }
 
         private fun renderPageDots(total: Int, active: Int) {
-            val container = pageDots ?: return
-            if (total <= 1) {
-                container.visibility = View.GONE
-                return
-            }
-            container.visibility = View.VISIBLE
-            container.removeAllViews()
-            val maxDots = Math.min(total, 5)
-            val mappedActive = if (total <= 5) active else ((active * (maxDots - 1)) / (total - 1))
-            val darkFg = Island.isDarkForeground
-            val activeDotColor = if (darkFg) Color.argb(216, 24, 24, 28) else Color.argb(232, 255, 255, 255)
-            val idleDotColor = if (darkFg) Color.argb(72, 24, 24, 28) else Color.argb(92, 255, 255, 255)
-            for (i in 0 until maxDots) {
-                val isCur = i == mappedActive
-                val dot = View(ctx).apply {
-                    background = GradientDrawable().apply {
-                        cornerRadius = dpf(2f)
-                        setColor(if (isCur) activeDotColor else idleDotColor)
-                    }
-                }
-                val w = if (isCur) dp(8) else dp(3)
-                val h = dp(3)
-                container.addView(dot, LinearLayout.LayoutParams(w, h).apply {
-                    if (i > 0) leftMargin = dp(3)
-                })
-            }
+            pageDots?.update(total, active, Island.isDarkForeground)
+        }
+
+        private fun setVisIfChanged(v: View?, vis: Int) {
+            if (v != null && v.visibility != vis) v.visibility = vis
         }
 
         private fun renderCurrentCard() {
@@ -3872,29 +4118,29 @@ private object Island {
             val card = cards[activeCardIndex]
             val multi = cards.size > 1
 
-            backCapsule?.visibility = if (multi) View.VISIBLE else View.GONE
+            setVisIfChanged(backCapsule, if (multi) View.VISIBLE else View.GONE)
             renderPageDots(cards.size, activeCardIndex)
 
             if (card.tier == CardTier.MUSIC && card.media != null) {
                 showingMusic = true
                 activeMediaCtrl = card.media
                 applyArtStyle(isMusic = true)
-                liveDot?.visibility = View.GONE
-                capsuleTitle?.text = card.title
-                capsuleSub?.text = card.subtitle
-                capsuleSub?.visibility = if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE
+                setVisIfChanged(liveDot, View.GONE)
+                if (capsuleTitle?.text?.toString() != card.title) capsuleTitle?.text = card.title
+                if (capsuleSub?.text?.toString() != card.subtitle) capsuleSub?.text = card.subtitle
+                setVisIfChanged(capsuleSub, if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE)
                 bindMusicArtwork(capsuleArt, card.media)
-                playBtn?.visibility = View.VISIBLE
+                setVisIfChanged(playBtn, View.VISIBLE)
                 bindPlayPauseIcon(playBtn, card.playing)
-                badge?.visibility = View.GONE
+                setVisIfChanged(badge, View.GONE)
             } else {
                 showingMusic = false
                 activeMediaCtrl = null
                 applyArtStyle(isMusic = false)
-                liveDot?.visibility = if (card.tier == CardTier.LIVE) View.VISIBLE else View.GONE
-                capsuleTitle?.text = card.title
-                capsuleSub?.text = card.subtitle
-                capsuleSub?.visibility = if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE
+                setVisIfChanged(liveDot, if (card.tier == CardTier.LIVE) View.VISIBLE else View.GONE)
+                if (capsuleTitle?.text?.toString() != card.title) capsuleTitle?.text = card.title
+                if (capsuleSub?.text?.toString() != card.subtitle) capsuleSub?.text = card.subtitle
+                setVisIfChanged(capsuleSub, if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE)
                 val live = card.live
                 val notif = card.notif
                 when {
@@ -3902,12 +4148,13 @@ private object Island {
                     notif != null -> bindNotificationIcon(capsuleArt, notif)
                     else -> setAppIcon(capsuleArt, card.pkg)
                 }
-                playBtn?.visibility = View.GONE
+                setVisIfChanged(playBtn, View.GONE)
                 if (multi) {
-                    badge?.text = "${activeCardIndex + 1}/${cards.size}"
-                    badge?.visibility = View.VISIBLE
+                    val bText = "${activeCardIndex + 1}/${cards.size}"
+                    if (badge?.text?.toString() != bText) badge?.text = bText
+                    setVisIfChanged(badge, View.VISIBLE)
                 } else {
-                    badge?.visibility = View.GONE
+                    setVisIfChanged(badge, View.GONE)
                 }
             }
         }
@@ -4061,6 +4308,8 @@ private object Island {
 
         private fun setAppIcon(iv: ImageView?, pkg: String) {
             if (iv == null) return
+            iv.setPadding(0, 0, 0, 0)
+            iv.background = null
             try {
                 val drw = ctx.packageManager.getApplicationIcon(pkg)
                 iv.setImageDrawable(drw)
