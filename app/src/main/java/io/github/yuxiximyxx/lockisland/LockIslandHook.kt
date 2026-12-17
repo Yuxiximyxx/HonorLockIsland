@@ -103,6 +103,11 @@ class LockIslandHook : IXposedHookLoadPackage {
         const val MARGIN_RECORDER_CLASS = "com.hihonor.keyguard.amazinglockscreen.MarginRecorder"
         const val MEDIA_PANEL_CLASS = "com.android.systemui.media.HnMediaControlPanelImpl"
         const val MUSIC_KEYGUARD_CLASS = "com.hihonor.keyguard.MusicKeyguardController"
+        const val KEYGUARD_BLUR_UTILS_CLASS = "com.hihonor.keyguard.util.KeyguardBlurUtils"
+        const val TRANSPARENCY_UTILS_CLASS = "com.hihonor.keyguard.util.SystemUIEffectsTransparencyUtils"
+        const val KEYGUARD_ENGINE_MGR_CLASS = "com.hihonor.keyguard.colorpick.KeyguardEngineManager"
+        const val BACKPLANE_PROVIDER_CLASS = "com.hihonor.keyguard.colorpick.viewdataprovider.BottomToolBackplaneDataProvider"
+        const val ICON_PROVIDER_CLASS = "com.hihonor.keyguard.colorpick.viewdataprovider.BottomToolIconDataProvider"
         const val DYNAMIC_CARD_VIEW_CLASS = "com.hihonor.systemui.dynamicserver.view.DynamicCardView"
         const val DYNAMIC_CARD_MANAGER_CLASS = "com.hihonor.systemui.dynamicserver.manager.NotificationCenterCardManager"
         const val INTERACTION_CARD_RECORD_CLASS = "com.hihonor.systemui.dynamicserver.record.InteractionDynamicCardRecord"
@@ -537,6 +542,41 @@ class LockIslandHook : IXposedHookLoadPackage {
             diag("probe: media panel hook failed: ${t.message}")
         }
 
+        // 5b. 同步荣耀锁屏底部快捷按钮（手电筒/相机）的实时壁纸/音乐封面取色与前景色
+        try {
+            val bpCls = XposedHelpers.findClass(BACKPLANE_PROVIDER_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                bpCls,
+                "onColorUpdated",
+                Any::class.java,
+                Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        val reason = p.args[1] as? Int ?: 0
+                        if (reason == 100) return
+                        Island.onBottomToolBackplaneColorUpdated(p.args[0])
+                    }
+                }
+            )
+            val iconCls = XposedHelpers.findClass(ICON_PROVIDER_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                iconCls,
+                "onColorUpdated",
+                Any::class.java,
+                Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        val reason = p.args[1] as? Int ?: 0
+                        if (reason == 100) return
+                        Island.onBottomToolIconColorUpdated(p.args[0])
+                    }
+                }
+            )
+            diag("probe: BottomTool color-pick sync hooks installed")
+        } catch (t: Throwable) {
+            diag("probe: BottomTool color-pick hook skipped: ${t.message}")
+        }
+
         // 6. 通知栈挂载点
         try {
             val stackCls = XposedHelpers.findClass(STACK_CLASS, lpparam.classLoader)
@@ -645,10 +685,10 @@ private data class IslandCard(
 )
 
 /**
- * 液态玻璃胶囊容器：
- * - 更通透偏亮的液态玻璃基底 + 斜向折射高光描边（贴近荣耀原生通知卡片反光质感）；
- * - 左侧封面/通知图标专属取色氛围光（常态柔和微光，按压封面/图标时绽放）；
- * - 通用手指触点径向流光（RadialGradient 随触点平滑移动 + 边框高光提亮）。
+ * 荣耀原生同源液态玻璃胶囊容器：
+ * - 接入荣耀原生 GPU 实时背景毛玻璃（KeyguardBlurUtils.drawBlurEffect -> ViewEx.setHnBlurParameters）；
+ * - 实时同步两侧手电筒/相机快捷按钮的壁纸/音乐封面取色底色（BottomToolBackplaneDataProvider）与原厂高光折射描边；
+ * - 常态零串色（不叠加冷蓝底色或常驻彩光）；手指按压时呈现柔和触点流光，按压左侧封面/图标时绽放取色光晕（单色图标用纯白柔光）。
  */
 private class LiquidGlassCapsuleView(
     context: Context,
@@ -669,7 +709,10 @@ private class LiquidGlassCapsuleView(
     private var glowIntensity = 0f
     private var auraBoost = 0f
     private var rimBoost = 0f
-    private var auraColor = Color.rgb(170, 215, 255)
+    private var auraColor = Color.WHITE
+    private var backplaneColor = Island.nativeBackplaneColor
+    private var darkForeground = Island.isDarkForeground
+    private var nativeBlurApplied = false
     private var glowAnim: ValueAnimator? = null
     private var auraAnim: ValueAnimator? = null
     private var lastW = 0
@@ -691,6 +734,24 @@ private class LiquidGlassCapsuleView(
     fun setAccentColor(color: Int) {
         if (auraColor != color) {
             auraColor = color
+            if (auraBoost > 0.01f) invalidate()
+        }
+    }
+
+    fun setThemeColors(backplane: Int, isDarkFg: Boolean) {
+        if (backplaneColor != backplane || darkForeground != isDarkFg) {
+            backplaneColor = backplane
+            darkForeground = isDarkFg
+            if (lastW > 0 && lastH > 0) rebuildFallbackShaders(lastW, lastH)
+            invalidate()
+        }
+    }
+
+    fun refreshNativeBlur() {
+        // 背板不上材质：垫在主胶囊正后方，上了会被主胶囊采进 backdrop（采样红线）
+        if (isBackDeck) return
+        if (height > 0) {
+            nativeBlurApplied = Island.applyNativeGlassBlur(context, this, height / 2)
             invalidate()
         }
     }
@@ -745,62 +806,52 @@ private class LiquidGlassCapsuleView(
         }
     }
 
-    private fun rebuildStaticShaders(w: Int, h: Int) {
+    private fun rebuildFallbackShaders(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
-        val fw = w.toFloat()
         val fh = h.toFloat()
-        if (isBackDeck) {
-            // 背板：略柔和、半透明亮银烟玻璃
-            bodyPaint.shader = LinearGradient(
-                0f, 0f, 0f, fh,
-                intArrayOf(Color.argb(46, 90, 102, 120), Color.argb(64, 30, 36, 46)),
-                null,
-                Shader.TileMode.CLAMP
-            )
-            sheenPaint.shader = LinearGradient(
-                0f, 0f, 0f, fh * 0.55f,
-                intArrayOf(Color.argb(36, 255, 255, 255), Color.argb(0, 255, 255, 255)),
-                null,
-                Shader.TileMode.CLAMP
-            )
-        } else {
-            // 主胶囊：更通透偏亮的液态玻璃（对齐荣耀原生通知卡片通透反光质感）
-            bodyPaint.shader = LinearGradient(
-                0f, 0f, 0f, fh,
-                // 真玻璃在场时基底只留薄 tint，让 backdrop 模糊/折射透出来；
-                // 未上玻璃（兜底）才用较实的渐变保可读（规范 6.2 非采样磨砂）。
-                if (glassMode != 0) intArrayOf(
-                    Color.argb(34, 120, 134, 152),
-                    Color.argb(26, 48, 56, 68),
-                    Color.argb(44, 28, 34, 44),
-                ) else intArrayOf(
-                    Color.argb(86, 120, 134, 152),
-                    Color.argb(74, 48, 56, 68),
-                    Color.argb(98, 28, 34, 44),
-                ),
-                floatArrayOf(0f, 0.45f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            sheenPaint.shader = LinearGradient(
-                0f, 0f, 0f, fh * 0.56f,
-                intArrayOf(Color.argb(66, 255, 255, 255), Color.argb(8, 255, 255, 255), Color.argb(0, 255, 255, 255)),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
+        val r = Color.red(backplaneColor)
+        val g = Color.green(backplaneColor)
+        val b = Color.blue(backplaneColor)
+        val rawA = Color.alpha(backplaneColor).coerceIn(28, 165)
+        // 真玻璃（原生毛玻璃/HnMaterial/区域模糊）在场时 tint 压薄让 backdrop 透出；
+        // 无玻璃兜底才用取色原 alpha 保可读（规范 6.2）。背板不上材质防采样串扰。
+        val glassOn = nativeBlurApplied || glassMode != 0
+        val a = when {
+            isBackDeck -> (rawA * 0.78f).toInt().coerceAtMost(64)
+            glassOn -> rawA.coerceAtMost(56)
+            else -> rawA
         }
+        bodyPaint.shader = null
+        bodyPaint.color = Color.argb(a, r, g, b)
+        val sheenA = if (isBackDeck) 16 else (if (darkForeground) 30 else 24)
+        sheenPaint.shader = LinearGradient(
+            0f, 0f, 0f, fh * 0.52f,
+            intArrayOf(Color.argb(sheenA, 255, 255, 255), Color.argb(0, 255, 255, 255)),
+            null,
+            Shader.TileMode.CLAMP
+        )
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         lastW = w
         lastH = h
-        rebuildStaticShaders(w, h)
-        if (!isBackDeck && w > 0 && h > 0) post { applySystemGlass() }
+        if (h > 0 && !isBackDeck) {
+            nativeBlurApplied = Island.applyNativeGlassBlur(context, this, h / 2)
+        }
+        rebuildFallbackShaders(w, h)
+        if (!isBackDeck && !nativeBlurApplied && w > 0 && h > 0) post { applySystemGlass() }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (!isBackDeck) post { applySystemGlass() }
+        if (!isBackDeck) post {
+            if (height > 0) nativeBlurApplied =
+                Island.applyNativeGlassBlur(context, this, height / 2)
+            if (!nativeBlurApplied) applySystemGlass() else {
+                rebuildFallbackShaders(width, height); invalidate()
+            }
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -880,7 +931,7 @@ private class LiquidGlassCapsuleView(
             ).invoke(null, this, mat, opt)
             glassMode = 1
             glassSig = sig
-            rebuildStaticShaders(width, height)
+            rebuildFallbackShaders(width, height)
             invalidate()
             LockIslandHook.diag("glass: HnMaterial liquid glass applied $sig")
             return
@@ -910,7 +961,7 @@ private class LiquidGlassCapsuleView(
             background = bd
             glassMode = 2
             glassSig = sig
-            rebuildStaticShaders(width, height)
+            rebuildFallbackShaders(width, height)
             invalidate()
             LockIslandHook.diag("glass: region background blur applied $sig")
         } catch (t: Throwable) {
@@ -924,7 +975,10 @@ private class LiquidGlassCapsuleView(
         if (w <= 0 || h <= 0) return
         if (w != lastW || h != lastH) {
             lastW = w; lastH = h
-            rebuildStaticShaders(w, h)
+            if (!isBackDeck) nativeBlurApplied =
+                Island.applyNativeGlassBlur(context, this, h / 2)
+            rebuildFallbackShaders(w, h)
+            if (!isBackDeck && !nativeBlurApplied) post { applySystemGlass() }
         }
         val fw = w.toFloat()
         val fh = h.toFloat()
@@ -937,16 +991,18 @@ private class LiquidGlassCapsuleView(
         canvas.save()
         canvas.clipPath(clipPath)
 
-        // 1. 亮透液态玻璃基底 + 顶部弧面高光反光
+        // 1. 与手电筒/相机同源的自适应底色（原生 GPU 毛玻璃开启时仅叠加原厂半透明取色底，不再压黑泛蓝）
         canvas.drawRoundRect(pillRect, radius, radius, bodyPaint)
-        canvas.drawRoundRect(pillRect, radius, radius, sheenPaint)
+        if (!nativeBlurApplied) {
+            canvas.drawRoundRect(pillRect, radius, radius, sheenPaint)
+        }
 
-        // 2. 左侧封面/通知图标专属取色氛围光（常态轻雾彩光，按压封面/图标时明显绽放）
-        if (!isBackDeck) {
+        // 2. 左侧封面/图标取色光晕：常态零串色，仅在按压左侧图标/封面时绽放（单色图标用纯白柔光）
+        if (!isBackDeck && auraBoost > 0.01f) {
             val auraCx = fh * 0.52f
             val auraCy = fh * 0.5f
             val auraRadius = fh * (0.95f + 0.45f * auraBoost)
-            val baseAlpha = (54 + (92 * auraBoost).toInt()).coerceIn(0, 175)
+            val baseAlpha = (118 * auraBoost).toInt().coerceIn(0, 132)
             val midAlpha = (baseAlpha * 0.42f).toInt()
             val cCenter = Color.argb(baseAlpha, Color.red(auraColor), Color.green(auraColor), Color.blue(auraColor))
             val cMid = Color.argb(midAlpha, Color.red(auraColor), Color.green(auraColor), Color.blue(auraColor))
@@ -960,17 +1016,18 @@ private class LiquidGlassCapsuleView(
             canvas.drawCircle(auraCx, auraCy, auraRadius, auraPaint)
         }
 
-        // 3. 通用手指触点径向流光（按压/拖动时跟手柔光）
+        // 3. 通用手指触点径向流光（按压/拖动时跟手柔光，中性纯白无冷蓝偏色）
         if (!isBackDeck && glowIntensity > 0.01f) {
             val gRadius = fh * 1.45f
-            val centerAlpha = (118 * glowIntensity).toInt().coerceIn(0, 140)
-            val midAlpha = (46 * glowIntensity).toInt().coerceIn(0, 70)
+            val rgb = if (darkForeground) 0 else 255
+            val centerAlpha = ((if (darkForeground) 42 else 108) * glowIntensity).toInt().coerceIn(0, 128)
+            val midAlpha = ((if (darkForeground) 16 else 40) * glowIntensity).toInt().coerceIn(0, 60)
             glowPaint.shader = RadialGradient(
                 glowX, glowY, gRadius,
                 intArrayOf(
-                    Color.argb(centerAlpha, 255, 255, 255),
-                    Color.argb(midAlpha, 225, 240, 255),
-                    Color.argb(0, 255, 255, 255),
+                    Color.argb(centerAlpha, rgb, rgb, rgb),
+                    Color.argb(midAlpha, rgb, rgb, rgb),
+                    Color.argb(0, rgb, rgb, rgb),
                 ),
                 floatArrayOf(0f, 0.48f, 1f),
                 Shader.TileMode.CLAMP
@@ -980,26 +1037,30 @@ private class LiquidGlassCapsuleView(
 
         canvas.restore()
 
-        // 4. 液态玻璃斜向折射高光描边（左上亮→中柔→右下微反光，按压或上拉时进一步提亮）
+        // 4. 优先调用荣耀原厂液态高光折射描边（与手电筒/相机按钮同源）
+        val drewNativeRim = Island.drawNativeHighlightStroke(canvas, w, h, clipPath)
         val boost = Math.max(glowIntensity * 0.7f, rimBoost)
-        val strokeW = (if (isBackDeck) 0.75f else (0.95f + 0.35f * boost)) * density
-        val topLeftA = (if (isBackDeck) 84 else (142 + (78 * boost).toInt())).coerceAtMost(235)
-        val midA = (if (isBackDeck) 26 else (44 + (48 * boost).toInt())).coerceAtMost(130)
-        val botRightA = (if (isBackDeck) 62 else (112 + (68 * boost).toInt())).coerceAtMost(200)
-        rimPaint.strokeWidth = strokeW
-        rimPaint.shader = LinearGradient(
-            0f, 0f, fw, fh,
-            intArrayOf(
-                Color.argb(topLeftA, 255, 255, 255),
-                Color.argb(midA, 220, 235, 255),
-                Color.argb(botRightA, 255, 255, 255),
-            ),
-            floatArrayOf(0f, 0.5f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        val inset = strokeW / 2f
-        pillRect.set(inset, inset, fw - inset, fh - inset)
-        canvas.drawRoundRect(pillRect, radius - inset, radius - inset, rimPaint)
+        if (!drewNativeRim || (!isBackDeck && boost > 0.02f)) {
+            val strokeW = (if (isBackDeck) 0.75f else (0.95f + 0.35f * boost)) * density
+            val rimRgb = if (darkForeground) 30 else 255
+            val topLeftA = if (drewNativeRim) (78 * boost).toInt() else (if (isBackDeck) 72 else (128 + (78 * boost).toInt())).coerceAtMost(220)
+            val midA = if (drewNativeRim) (28 * boost).toInt() else (if (isBackDeck) 22 else (36 + (42 * boost).toInt())).coerceAtMost(110)
+            val botRightA = if (drewNativeRim) (56 * boost).toInt() else (if (isBackDeck) 52 else (96 + (64 * boost).toInt())).coerceAtMost(185)
+            rimPaint.strokeWidth = strokeW
+            rimPaint.shader = LinearGradient(
+                0f, 0f, fw, fh,
+                intArrayOf(
+                    Color.argb(topLeftA, rimRgb, rimRgb, rimRgb),
+                    Color.argb(midA, rimRgb, rimRgb, rimRgb),
+                    Color.argb(botRightA, rimRgb, rimRgb, rimRgb),
+                ),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            val inset = strokeW / 2f
+            pillRect.set(inset, inset, fw - inset, fh - inset)
+            canvas.drawRoundRect(pillRect, radius - inset, radius - inset, rimPaint)
+        }
     }
 }
 
@@ -1020,6 +1081,14 @@ private class PlayPauseDrawable(private var playing: Boolean) : Drawable() {
     fun setPlaying(isPlaying: Boolean) {
         if (playing != isPlaying) {
             playing = isPlaying
+            invalidateSelf()
+        }
+    }
+
+    fun setTintColor(color: Int) {
+        if (barPaint.color != color || playPaint.color != color) {
+            barPaint.color = color
+            playPaint.color = color
             invalidateSelf()
         }
     }
@@ -1096,6 +1165,92 @@ private object Island {
     // 荣耀原生媒体面板状态
     @Volatile private var mediaPanelRef: WeakReference<Any>? = null
     @Volatile private var mediaDataRef: WeakReference<Any>? = null
+
+    // 荣耀原生快捷按钮同步取色（与手电筒/相机同源，默认中性微白毛玻璃，不发蓝发黑）
+    @Volatile var nativeBackplaneColor: Int = Color.argb(46, 255, 255, 255)
+    @Volatile var nativeIconColor: Int = Color.WHITE
+    @Volatile var isDarkForeground: Boolean = false
+    @Volatile private var lastLoggedThemeSig = ""
+
+    private fun resolvePickedIntColor(colorObj: Any?): Int? {
+        if (colorObj == null) return null
+        val cl = LockIslandHook.systemUiClassLoader ?: return null
+        return try {
+            val mgrCls = XposedHelpers.findClass(LockIslandHook.KEYGUARD_ENGINE_MGR_CLASS, cl)
+            val mgr = XposedHelpers.callStaticMethod(mgrCls, "getInstance") ?: return null
+            val svc = XposedHelpers.callMethod(mgr, "getColorPickService") ?: return null
+            XposedHelpers.callMethod(svc, "getIntColor", colorObj) as? Int
+        } catch (_: Throwable) { null }
+    }
+
+    private fun isColorDark(color: Int): Boolean {
+        val luma = (0.299f * Color.red(color) + 0.587f * Color.green(color) + 0.114f * Color.blue(color)) / 255f
+        return luma < 0.48f
+    }
+
+    fun applyNativeGlassBlur(ctx: Context, view: View, cornerRadiusPx: Int): Boolean {
+        val cl = LockIslandHook.systemUiClassLoader ?: return false
+        return try {
+            val blurCls = XposedHelpers.findClass(LockIslandHook.KEYGUARD_BLUR_UTILS_CLASS, cl)
+            val open = try {
+                XposedHelpers.callStaticMethod(blurCls, "isTransparentModeOpen") as? Boolean ?: false
+            } catch (_: Throwable) { false }
+            XposedHelpers.callStaticMethod(blurCls, "drawBlurEffect", ctx, view, cornerRadiusPx)
+            open
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun drawNativeHighlightStroke(canvas: Canvas, w: Int, h: Int, path: Path): Boolean {
+        val cl = LockIslandHook.systemUiClassLoader ?: return false
+        return try {
+            val blurCls = XposedHelpers.findClass(LockIslandHook.KEYGUARD_BLUR_UTILS_CLASS, cl)
+            val open = XposedHelpers.callStaticMethod(blurCls, "isTransparentModeOpen") as? Boolean ?: false
+            if (!open) return false
+            val transCls = XposedHelpers.findClass(LockIslandHook.TRANSPARENCY_UTILS_CLASS, cl)
+            XposedHelpers.callStaticMethod(transCls, "drawHighLightStroke", canvas, w, h, path)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun onBottomToolBackplaneColorUpdated(colorObj: Any?) {
+        val c = resolvePickedIntColor(colorObj) ?: return
+        nativeBackplaneColor = c
+        notifyAdaptiveAppearanceChanged()
+    }
+
+    fun onBottomToolIconColorUpdated(colorObj: Any?) {
+        val c = resolvePickedIntColor(colorObj) ?: return
+        nativeIconColor = c
+        isDarkForeground = isColorDark(c)
+        notifyAdaptiveAppearanceChanged()
+    }
+
+    /** 首次挂载时直接从右侧相机快捷按钮背景读取当前颜色，确保首帧即对齐两侧按钮 */
+    fun seedColorsFromShortcut(shortcut: View?) {
+        if (shortcut == null) return
+        try {
+            val bgView = XposedHelpers.getObjectField(shortcut, "mToolsIconBackground") as? View
+            val gd = bgView?.background as? GradientDrawable
+            val c = gd?.color?.defaultColor
+            if (c != null && c != 0) {
+                nativeBackplaneColor = c
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun notifyAdaptiveAppearanceChanged() {
+        val sig = String.format("bp=#%08X fg=#%08X darkFg=%b", nativeBackplaneColor, nativeIconColor, isDarkForeground)
+        if (sig != lastLoggedThemeSig) {
+            lastLoggedThemeSig = sig
+            LockIslandHook.diag("theme: synced $sig")
+        }
+        val list = synchronized(controllers) { controllers.values.toList() }
+        list.forEach { it.applyAdaptiveAppearance() }
+    }
 
     private val OVERLAY_SIBLING_CLASSES = setOf(
         "com.android.systemui.controllercenter.HnControlCenterScrollView",
@@ -1634,9 +1789,9 @@ private object Island {
             } catch (_: Throwable) {}
         }
 
-        /** 从专辑封面/通知图标提取主色调用于左侧专属光晕（采样 16x16 低开销，优先高饱和度色） */
+        /** 从专辑封面/通知图标提取主色调用于按压左侧图标时的氛围光（单色白/灰图标返回纯白，绝不兜底冷蓝） */
         private fun sampleVibrantColor(drawable: Drawable?, bitmap: Bitmap? = null): Int {
-            val fallback = Color.rgb(176, 218, 255)
+            val fallback = Color.WHITE
             val bmp: Bitmap = try {
                 if (bitmap != null && !bitmap.isRecycled) {
                     Bitmap.createScaledBitmap(bitmap, 16, 16, true)
@@ -1660,8 +1815,8 @@ private object Island {
                         val a = Color.alpha(px)
                         if (a < 100) continue
                         Color.colorToHSV(px, hsv)
-                        // 过滤纯黑白灰，优先高饱和亮色
-                        if (hsv[2] < 0.14f) continue
+                        // 过滤纯黑白灰（如白色睡眠单色图标），仅对真正有彩色的图标取主色
+                        if (hsv[1] < 0.18f || hsv[2] < 0.14f) continue
                         val weight = (0.15f + hsv[1] * hsv[1] * 2.5f) * (0.4f + hsv[2] * 0.6f)
                         rSum += Color.red(px) * weight
                         gSum += Color.green(px) * weight
@@ -1675,16 +1830,47 @@ private object Island {
                         (gSum / wSum).toInt().coerceIn(0, 255),
                         (bSum / wSum).toInt().coerceIn(0, 255),
                     )
-                    // 适度提亮保鲜，保证在液态玻璃下呈现柔和霓虹质感
+                    // 适度提亮保鲜，保证按压时呈现柔和彩光
                     Color.colorToHSV(avg, hsv)
                     hsv[1] = hsv[1].coerceAtLeast(0.35f).coerceAtMost(0.88f)
-                    hsv[2] = hsv[2].coerceAtLeast(0.72f).coerceAtMost(0.96f)
+                    hsv[2] = hsv[2].coerceAtLeast(0.76f).coerceAtMost(0.96f)
                     Color.HSVToColor(hsv)
                 }
             } catch (_: Throwable) {
                 fallback
             } finally {
                 try { if (bmp !== bitmap) bmp.recycle() } catch (_: Throwable) {}
+            }
+        }
+
+        /** 实时同步两侧快捷按钮的底色与文字亮暗极性（适配深色/暖色/极浅纯白壁纸与专辑封面） */
+        fun applyAdaptiveAppearance() {
+            runOnMainSyncOrPost {
+                val bp = Island.nativeBackplaneColor
+                val darkFg = Island.isDarkForeground
+                capsule?.setThemeColors(bp, darkFg)
+                backCapsule?.setThemeColors(bp, darkFg)
+
+                val primaryFg = if (darkFg) Color.argb(235, 24, 24, 28) else Color.argb(248, 255, 255, 255)
+                val subFg = if (darkFg) Color.argb(175, 24, 24, 28) else Color.argb(198, 255, 255, 255)
+                val pillBg = if (darkFg) Color.argb(28, 0, 0, 0) else Color.argb(56, 255, 255, 255)
+                val btnBg = if (darkFg) Color.argb(26, 0, 0, 0) else Color.argb(42, 255, 255, 255)
+                val ringColor = if (darkFg) Color.argb(56, 0, 0, 0) else Color.argb(74, 255, 255, 255)
+
+                capsuleTitle?.setTextColor(primaryFg)
+                capsuleSub?.setTextColor(subFg)
+                badge?.setTextColor(primaryFg)
+                (badge?.background as? GradientDrawable)?.setColor(pillBg)
+                (playBtn?.background as? GradientDrawable)?.setColor(btnBg)
+                playPauseVector.setTintColor(primaryFg)
+                playBtn?.drawable?.let { drw ->
+                    if (drw !== playPauseVector) drw.setTint(primaryFg)
+                }
+                (artRing?.background as? GradientDrawable)?.setStroke(
+                    Math.max(1, (0.65f * ctx.resources.displayMetrics.density).toInt()),
+                    ringColor
+                )
+                if (cards.size > 1) renderPageDots(cards.size, activeCardIndex)
             }
         }
 
@@ -2517,6 +2703,10 @@ private object Island {
                 bLp.height = btnH
                 back.layoutParams = bLp
             }
+            Island.seedColorsFromShortcut(rightShortcut ?: leftShortcut)
+            applyAdaptiveAppearance()
+            cap.refreshNativeBlur()
+            back.refreshNativeBlur()
             resetDeckRestState()
 
             shortcutSynced = true
@@ -2806,6 +2996,8 @@ private object Island {
             )
             LockIslandHook.diag("probe: root mounted into ${mountHost.javaClass.simpleName} (inBottomTools=$mountedInBottomTools)")
             root = r
+            Island.seedColorsFromShortcut(rightShortcut)
+            applyAdaptiveAppearance()
             return r
         }
 
@@ -3049,7 +3241,7 @@ private object Island {
                     iv.visibility = View.VISIBLE
                     capsule?.setAccentColor(
                         if (item.sbn.notification.color != 0) item.sbn.notification.color
-                        else Color.rgb(176, 218, 255)
+                        else Color.WHITE
                     )
                     return
                 }
@@ -3059,11 +3251,13 @@ private object Island {
 
         private fun bindPlayPauseIcon(iv: ImageView?, playing: Boolean) {
             if (iv == null) return
+            val fg = if (Island.isDarkForeground) Color.argb(235, 24, 24, 28) else Color.argb(245, 255, 255, 255)
             val nativeDrw = Island.getNativePlayPauseDrawable()
             if (nativeDrw != null) {
-                nativeDrw.setTint(Color.argb(245, 255, 255, 255))
+                nativeDrw.setTint(fg)
                 iv.setImageDrawable(nativeDrw)
             } else {
+                playPauseVector.setTintColor(fg)
                 playPauseVector.setPlaying(playing)
                 iv.setImageDrawable(playPauseVector)
             }
@@ -3479,12 +3673,15 @@ private object Island {
             container.removeAllViews()
             val maxDots = Math.min(total, 5)
             val mappedActive = if (total <= 5) active else ((active * (maxDots - 1)) / (total - 1))
+            val darkFg = Island.isDarkForeground
+            val activeDotColor = if (darkFg) Color.argb(216, 24, 24, 28) else Color.argb(232, 255, 255, 255)
+            val idleDotColor = if (darkFg) Color.argb(72, 24, 24, 28) else Color.argb(92, 255, 255, 255)
             for (i in 0 until maxDots) {
                 val isCur = i == mappedActive
                 val dot = View(ctx).apply {
                     background = GradientDrawable().apply {
                         cornerRadius = dpf(2f)
-                        setColor(if (isCur) Color.argb(232, 255, 255, 255) else Color.argb(92, 255, 255, 255))
+                        setColor(if (isCur) activeDotColor else idleDotColor)
                     }
                 }
                 val w = if (isCur) dp(8) else dp(3)
