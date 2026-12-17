@@ -104,6 +104,7 @@ class LockIslandHook : IXposedHookLoadPackage {
         const val MEDIA_PANEL_CLASS = "com.android.systemui.media.HnMediaControlPanelImpl"
         const val MUSIC_KEYGUARD_CLASS = "com.hihonor.keyguard.MusicKeyguardController"
         const val KEYGUARD_BLUR_UTILS_CLASS = "com.hihonor.keyguard.util.KeyguardBlurUtils"
+        const val VIEW_BLUR_CLASS = "com.hihonor.keyguard.support.ViewBlur"
         const val TRANSPARENCY_UTILS_CLASS = "com.hihonor.keyguard.util.SystemUIEffectsTransparencyUtils"
         const val KEYGUARD_ENGINE_MGR_CLASS = "com.hihonor.keyguard.colorpick.KeyguardEngineManager"
         const val BACKPLANE_PROVIDER_CLASS = "com.hihonor.keyguard.colorpick.viewdataprovider.BottomToolBackplaneDataProvider"
@@ -712,12 +713,13 @@ private class LiquidGlassCapsuleView(
     private var auraColor = Color.WHITE
     private var backplaneColor = Island.nativeBackplaneColor
     private var darkForeground = Island.isDarkForeground
-    private var nativeBlurApplied = false
+    // 原生玻璃等级：0=未启用 1=KeyguardBlurUtils 2=ViewBlur.blurIconBackground(与手电筒/相机按钮100%同源，自带EdgeLight)
+    private var nativeBlurMode = 0
     private var glowAnim: ValueAnimator? = null
     private var auraAnim: ValueAnimator? = null
     private var lastW = 0
     private var lastH = 0
-    // 真玻璃模式：0=未上（渐变兜底） 1=荣耀 HnMaterial 液态玻璃 2=系统区域背景模糊
+    // 回退真玻璃模式：0=未上（渐变兜底） 1=荣耀 HnMaterial 液态玻璃 2=系统区域背景模糊
     private var glassMode = 0
     private var glassSig = ""
 
@@ -751,7 +753,8 @@ private class LiquidGlassCapsuleView(
         // 背板不上材质：垫在主胶囊正后方，上了会被主胶囊采进 backdrop（采样红线）
         if (isBackDeck) return
         if (height > 0) {
-            nativeBlurApplied = Island.applyNativeGlassBlur(context, this, height / 2)
+            nativeBlurMode = Island.applyNativeGlassBlur(context, this, height / 2)
+            rebuildFallbackShaders(width, height)
             invalidate()
         }
     }
@@ -813,17 +816,18 @@ private class LiquidGlassCapsuleView(
         val g = Color.green(backplaneColor)
         val b = Color.blue(backplaneColor)
         val rawA = Color.alpha(backplaneColor).coerceIn(28, 165)
-        // 真玻璃（原生毛玻璃/HnMaterial/区域模糊）在场时 tint 压薄让 backdrop 透出；
-        // 无玻璃兜底才用取色原 alpha 保可读（规范 6.2）。背板不上材质防采样串扰。
-        val glassOn = nativeBlurApplied || glassMode != 0
+        // 真玻璃在场时压薄 tint 让 backdrop 透出；ViewBlur.blurIconBackground 自带多遮罩与提亮，
+        // 只需极薄一层快捷按钮取色避免重复压暗发灰；背板不上材质防采样串扰。
+        val glassOn = nativeBlurMode != 0 || glassMode != 0
         val a = when {
-            isBackDeck -> (rawA * 0.78f).toInt().coerceAtMost(64)
-            glassOn -> rawA.coerceAtMost(56)
+            isBackDeck -> (rawA * 0.72f).toInt().coerceAtMost(56)
+            nativeBlurMode == 2 -> rawA.coerceAtMost(26)
+            glassOn -> rawA.coerceAtMost(48)
             else -> rawA
         }
         bodyPaint.shader = null
         bodyPaint.color = Color.argb(a, r, g, b)
-        val sheenA = if (isBackDeck) 16 else (if (darkForeground) 30 else 24)
+        val sheenA = if (isBackDeck) 14 else (if (darkForeground) 26 else 22)
         sheenPaint.shader = LinearGradient(
             0f, 0f, 0f, fh * 0.52f,
             intArrayOf(Color.argb(sheenA, 255, 255, 255), Color.argb(0, 255, 255, 255)),
@@ -837,18 +841,18 @@ private class LiquidGlassCapsuleView(
         lastW = w
         lastH = h
         if (h > 0 && !isBackDeck) {
-            nativeBlurApplied = Island.applyNativeGlassBlur(context, this, h / 2)
+            nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
         }
         rebuildFallbackShaders(w, h)
-        if (!isBackDeck && !nativeBlurApplied && w > 0 && h > 0) post { applySystemGlass() }
+        if (!isBackDeck && nativeBlurMode == 0 && w > 0 && h > 0) post { applySystemGlass() }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         if (!isBackDeck) post {
-            if (height > 0) nativeBlurApplied =
+            if (height > 0) nativeBlurMode =
                 Island.applyNativeGlassBlur(context, this, height / 2)
-            if (!nativeBlurApplied) applySystemGlass() else {
+            if (nativeBlurMode == 0) applySystemGlass() else {
                 rebuildFallbackShaders(width, height); invalidate()
             }
         }
@@ -975,10 +979,10 @@ private class LiquidGlassCapsuleView(
         if (w <= 0 || h <= 0) return
         if (w != lastW || h != lastH) {
             lastW = w; lastH = h
-            if (!isBackDeck) nativeBlurApplied =
+            if (!isBackDeck) nativeBlurMode =
                 Island.applyNativeGlassBlur(context, this, h / 2)
             rebuildFallbackShaders(w, h)
-            if (!isBackDeck && !nativeBlurApplied) post { applySystemGlass() }
+            if (!isBackDeck && nativeBlurMode == 0) post { applySystemGlass() }
         }
         val fw = w.toFloat()
         val fh = h.toFloat()
@@ -991,9 +995,9 @@ private class LiquidGlassCapsuleView(
         canvas.save()
         canvas.clipPath(clipPath)
 
-        // 1. 与手电筒/相机同源的自适应底色（原生 GPU 毛玻璃开启时仅叠加原厂半透明取色底，不再压黑泛蓝）
+        // 1. 与手电筒/相机同源的自适应底色（原生玻璃开启时不叠加额外灰罩）
         canvas.drawRoundRect(pillRect, radius, radius, bodyPaint)
-        if (!nativeBlurApplied) {
+        if (nativeBlurMode == 0 && glassMode == 0) {
             canvas.drawRoundRect(pillRect, radius, radius, sheenPaint)
         }
 
@@ -1037,8 +1041,13 @@ private class LiquidGlassCapsuleView(
 
         canvas.restore()
 
-        // 4. 优先调用荣耀原厂液态高光折射描边（与手电筒/相机按钮同源）
-        val drewNativeRim = Island.drawNativeHighlightStroke(canvas, w, h, clipPath)
+        // 4. 优先用 ViewBlur 原生 EdgeLight（nativeBlurMode==2 时已由材质绘制，避免双描边）；
+        // 其余模式调用荣耀原厂液态高光描边，并在按压/上拉时叠加柔和反馈边
+        val drewNativeRim = if (nativeBlurMode == 2 && !isBackDeck) {
+            true
+        } else {
+            Island.drawNativeHighlightStroke(canvas, w, h, clipPath)
+        }
         val boost = Math.max(glowIntensity * 0.7f, rimBoost)
         if (!drewNativeRim || (!isBackDeck && boost > 0.02f)) {
             val strokeW = (if (isBackDeck) 0.75f else (0.95f + 0.35f * boost)) * density
@@ -1171,6 +1180,7 @@ private object Island {
     @Volatile var nativeIconColor: Int = Color.WHITE
     @Volatile var isDarkForeground: Boolean = false
     @Volatile private var lastLoggedThemeSig = ""
+    @Volatile private var lastLoggedGlassSig = ""
 
     private fun resolvePickedIntColor(colorObj: Any?): Int? {
         if (colorObj == null) return null
@@ -1188,17 +1198,69 @@ private object Island {
         return luma < 0.48f
     }
 
-    fun applyNativeGlassBlur(ctx: Context, view: View, cornerRadiusPx: Int): Boolean {
-        val cl = LockIslandHook.systemUiClassLoader ?: return false
-        return try {
+    /**
+     * 主胶囊原生玻璃下发：
+     * - 返回 2：成功调用 ViewBlur.blurIconBackground（荣耀 MagicOS 11 锁屏快捷钮 100% 同款 HnMaterial 液态玻璃，
+     *   自带 brightness=0.08 + ViewBlur.multiColor + EdgeLightParamEx，避免旧版 0x3FA6A6A6 灰罩压暗）；
+     * - 返回 1：回退 KeyguardBlurUtils.drawBlurEffect 原生 GPU 毛玻璃；
+     * - 返回 0：未启用，交由 applySystemGlass() 走 HnMaterial/区域模糊回退。
+     */
+    fun applyNativeGlassBlur(ctx: Context, view: View, cornerRadiusPx: Int): Int {
+        val cl = LockIslandHook.systemUiClassLoader ?: return 0
+        try {
             val blurCls = XposedHelpers.findClass(LockIslandHook.KEYGUARD_BLUR_UTILS_CLASS, cl)
             val open = try {
                 XposedHelpers.callStaticMethod(blurCls, "isTransparentModeOpen") as? Boolean ?: false
             } catch (_: Throwable) { false }
+            if (!open) return 0
+
+            // 首选：与手电筒/相机按钮完全同源的 ViewBlur.blurIconBackground
+            try {
+                val enableGlass = try {
+                    XposedHelpers.callStaticMethod(blurCls, "isEnableGlass", ctx) as? Boolean ?: false
+                } catch (_: Throwable) { false }
+                if (enableGlass && view.height > 0) {
+                    val viewBlurCls = XposedHelpers.findClass(LockIslandHook.VIEW_BLUR_CLASS, cl)
+                    val radius = try {
+                        XposedHelpers.callStaticMethod(blurCls, "getRadiusFromDegree") as? Float ?: 10f
+                    } catch (_: Throwable) { 10f }
+                    val sat = try {
+                        XposedHelpers.callStaticMethod(blurCls, "getSaturationFromDegree") as? Float ?: 1.3f
+                    } catch (_: Throwable) { 1.3f }
+                    @Suppress("UNCHECKED_CAST")
+                    val shapeEnum = XposedHelpers.findClass(
+                        "com.hihonor.android.graphics.material.atomiceffect.ShapeParamEx\$Shape",
+                        cl
+                    ) as Class<out Enum<*>>
+                    val rrect = java.lang.Enum.valueOf(shapeEnum, "RRect")
+                    val method = viewBlurCls.getMethod(
+                        "blurIconBackground",
+                        Bitmap::class.java,
+                        View::class.java,
+                        Float::class.javaPrimitiveType,
+                        Float::class.javaPrimitiveType,
+                        Boolean::class.javaPrimitiveType,
+                        Boolean::class.javaPrimitiveType,
+                        Boolean::class.javaPrimitiveType,
+                        shapeEnum,
+                    )
+                    method.invoke(null, null, view, radius, sat, true, false, true, rrect)
+                    val gSig = "viewblur:${view.width}x${view.height}"
+                    if (lastLoggedGlassSig != gSig) {
+                        lastLoggedGlassSig = gSig
+                        LockIslandHook.diag("glass: ViewBlur.blurIconBackground applied (${view.width}x${view.height} r=$radius sat=$sat)")
+                    }
+                    return 2
+                }
+            } catch (t: Throwable) {
+                LockIslandHook.diag("glass: ViewBlur.blurIconBackground fallback: ${t.message}")
+            }
+
+            // 次选：KeyguardBlurUtils.drawBlurEffect
             XposedHelpers.callStaticMethod(blurCls, "drawBlurEffect", ctx, view, cornerRadiusPx)
-            open
+            return 1
         } catch (_: Throwable) {
-            false
+            return 0
         }
     }
 
@@ -1376,12 +1438,53 @@ private object Island {
         }
     }
 
+    private fun anyExpandingFromMusicKeyguard(): Boolean {
+        val list = synchronized(controllers) { controllers.values.toList() }
+        return list.any { it.isExpandingFromMusicKeyguardPublic() }
+    }
+
+    /** 音乐锁屏下强制切入 NUMBER(2) 折叠态，配合 isResidentRowForNumber 让所有非音乐通知（含睡眠/微信/外卖）统一收进锁屏岛 */
+    fun collapseStackForMusicKeyguard() {
+        if (!globalCfg.enabled || !globalCfg.hideOriginal) return
+        if (LockIslandHook.statusBarState != 1 || !isInMusicKeyguardMode()) return
+        if (anyShadeOverlayOpen() || anyExpandingFromMusicKeyguard()) return
+        val algo = stackAlgoRef?.get() ?: return
+        try {
+            val stateObj = XposedHelpers.getObjectField(algo, "mHwAlgorithmState") ?: return
+            val curState = XposedHelpers.getIntField(stateObj, "mKeyguardNtfState")
+            if (curState != 2) {
+                internalNtfStateUpdate = true
+                try {
+                    XposedHelpers.callMethod(algo, "updateKeyguardNtfState", 2, "lockisland music keyguard")
+                    val hwStack = XposedHelpers.getObjectField(algo, "mHwStackScrollLayout")
+                    if (hwStack != null) {
+                        XposedHelpers.callMethod(hwStack, "requestHostViewUpdate")
+                    }
+                    LockIslandHook.diag("mk: collapsed keyguard stack $curState -> 2 (dedup non-media notifs)")
+                } finally {
+                    internalNtfStateUpdate = false
+                }
+            }
+        } catch (t: Throwable) {
+            LockIslandHook.diag("collapseStackForMusicKeyguard failed: ${t.message}")
+        }
+    }
+
     fun onUpdateKeyguardNtfState(p: XC_MethodHook.MethodHookParam) {
         if (internalNtfStateUpdate) return
         if (!globalCfg.enabled || !globalCfg.hideOriginal) return
-        if (LockIslandHook.statusBarState != 1 || isInMusicKeyguardMode()) return
+        if (LockIslandHook.statusBarState != 1) return
         val newState = p.args[0] as? Int ?: return
         val reason = p.args[1] as? String ?: return
+
+        // 音乐锁屏期间：阻止系统将通知栈从 NUMBER(2) 展开为 STACK(3)/LIST(1)（避免与底部锁屏岛重复展示）
+        if (isInMusicKeyguardMode()) {
+            if (newState != 2 && !anyExpandingFromMusicKeyguard() && !anyShadeOverlayOpen()) {
+                p.result = null
+            }
+            return
+        }
+
         if (newState != 2) return
 
         val expandedCtrls = synchronized(controllers) {
@@ -1767,6 +1870,9 @@ private object Island {
 
         fun isExpandedOnNormalLockscreen(): Boolean =
             expanded && cachedCfg.enabled && cachedCfg.hideOriginal && isNormalKeyguardLocked()
+
+        fun isExpandingFromMusicKeyguardPublic(): Boolean =
+            expandAfterMusicKeyguardExit || expanded
 
         fun onNativeSwipeDownFoldToIsland() {
             runOnMainSyncOrPost {
@@ -2439,10 +2545,12 @@ private object Island {
                 restoreStackIfWeHid()
                 lastClockSuppressed = false
                 lastSignature = ""
-                // 延迟一帧刷新：通知算法按新常驻规则重排（仅留音乐播放器，收起外卖大卡）并在底部亮起锁屏岛
+                // 音乐锁屏下主动切入 NUMBER(2) 折叠态：仅留音乐播放器卡，所有非音乐通知（睡眠/微信/外卖等）统一收进底部锁屏岛
                 root?.visibility = View.GONE
+                Island.collapseStackForMusicKeyguard()
                 Island.resetStackAlgoDragProgress()
                 handler.postDelayed({
+                    Island.collapseStackForMusicKeyguard()
                     Island.resetStackAlgoDragProgress()
                     tick()
                 }, 120L)
@@ -2818,9 +2926,11 @@ private object Island {
                 }
             )
 
-            // 顶层主液态玻璃胶囊（带触点径向流光 + 左侧取色氛围光）
+            // 顶层主液态玻璃胶囊（纯平 0dp 无暗影，避免系统黑影破坏与两侧快捷按钮一致的通透暖玻璃质感）
             val cap = LiquidGlassCapsuleView(ctx, isBackDeck = false).apply {
-                elevation = dpf(5f)
+                elevation = 0f
+                outlineAmbientShadowColor = Color.TRANSPARENT
+                outlineSpotShadowColor = Color.TRANSPARENT
                 isClickable = true
                 setOnClickListener {
                     haptic(HapticFeedbackConstants.CONTEXT_CLICK)
@@ -3178,20 +3288,63 @@ private object Island {
             setAppIcon(iv, m.packageName)
         }
 
-        private fun extractRowIconDrawable(row: View?): Drawable? {
+        private fun isDrawableMonochromeWhite(drawable: Drawable): Boolean {
+            val bmp = try {
+                val b = Bitmap.createBitmap(12, 12, Bitmap.Config.ARGB_8888)
+                val c = Canvas(b)
+                val old = drawable.copyBounds()
+                drawable.setBounds(0, 0, 12, 12)
+                drawable.draw(c)
+                drawable.bounds = old
+                b
+            } catch (_: Throwable) { return false }
+            return try {
+                var visiblePx = 0
+                var colorfulPx = 0
+                var brightPx = 0
+                val hsv = FloatArray(3)
+                for (y in 0 until bmp.height) {
+                    for (x in 0 until bmp.width) {
+                        val px = bmp.getPixel(x, y)
+                        if (Color.alpha(px) < 100) continue
+                        visiblePx++
+                        Color.colorToHSV(px, hsv)
+                        if (hsv[1] >= 0.22f) colorfulPx++
+                        if (hsv[2] >= 0.72f) brightPx++
+                    }
+                }
+                visiblePx > 0 && colorfulPx == 0 && brightPx >= visiblePx * 0.7f
+            } catch (_: Throwable) {
+                false
+            } finally {
+                try { bmp.recycle() } catch (_: Throwable) {}
+            }
+        }
+
+        private fun extractRowIconWithBg(row: View?): Pair<Drawable, Drawable?>? {
             if (row == null) return null
-            var visibleIcon: Drawable? = null
-            var anyIcon: Drawable? = null
+            var visibleMatch: Pair<Drawable, Drawable?>? = null
+            var anyMatch: Pair<Drawable, Drawable?>? = null
+            fun pickBg(v: View): Drawable? {
+                val own = v.background?.constantState?.newDrawable()?.mutate()
+                if (own != null) return own
+                val parent = v.parent as? View
+                if (parent != null && parent.width in dp(20)..dp(56) && parent.height in dp(20)..dp(56)) {
+                    return parent.background?.constantState?.newDrawable()?.mutate()
+                }
+                return null
+            }
             fun walk(v: View, branchVisible: Boolean) {
-                if (visibleIcon != null) return
+                if (visibleMatch != null) return
                 val curVis = branchVisible && v.visibility == View.VISIBLE
                 if (v is ImageView && v.id == android.R.id.icon && v.drawable != null) {
                     val d = v.drawable.constantState?.newDrawable()?.mutate() ?: v.drawable
+                    val pair = Pair(d, pickBg(v))
                     if (curVis) {
-                        visibleIcon = d
+                        visibleMatch = pair
                         return
-                    } else if (anyIcon == null) {
-                        anyIcon = d
+                    } else if (anyMatch == null) {
+                        anyMatch = pair
                     }
                 }
                 if (v is ViewGroup) {
@@ -3203,7 +3356,7 @@ private object Island {
                     for (i in 0 until row.childCount) walk(row.getChildAt(i), true)
                 }
             } catch (_: Throwable) {}
-            return visibleIcon ?: anyIcon
+            return visibleMatch ?: anyMatch
         }
 
         private fun bindNotificationIcon(iv: ImageView?, item: NotifItem) {
@@ -3211,7 +3364,28 @@ private object Island {
             iv.setPadding(0, 0, 0, 0)
             iv.background = null
 
-            extractRowIconDrawable(item.rowView)?.let { drw ->
+            extractRowIconWithBg(item.rowView)?.let { (drw, rowBg) ->
+                if (rowBg != null) {
+                    iv.background = rowBg
+                    iv.setPadding(dp(5), dp(5), dp(5), dp(5))
+                    iv.setImageDrawable(drw)
+                    iv.visibility = View.VISIBLE
+                    capsule?.setAccentColor(sampleVibrantColor(rowBg))
+                    return
+                }
+                val accent = item.sbn.notification.color
+                if (accent != 0 && isDrawableMonochromeWhite(drw)) {
+                    // 系统单色白图标（如「睡眠」青色底床图标）还原原厂彩色圆角方底
+                    iv.background = GradientDrawable().apply {
+                        cornerRadius = dpf(8f)
+                        setColor(accent)
+                    }
+                    iv.setPadding(dp(6), dp(6), dp(6), dp(6))
+                    iv.setImageDrawable(drw)
+                    iv.visibility = View.VISIBLE
+                    capsule?.setAccentColor(accent)
+                    return
+                }
                 iv.setImageDrawable(drw)
                 iv.visibility = View.VISIBLE
                 capsule?.setAccentColor(sampleVibrantColor(drw))
@@ -3779,8 +3953,11 @@ private object Island {
 
             val allCards = buildPriorityCards(notifs, dynamicLives, m, hasMedia, playing, priv)
 
-            // 音乐锁屏下：底部锁屏岛取代原厂「● N 个通知」，仅展示「非音乐通知」（实况 > 普通），无则自动隐藏
+            // 音乐锁屏下：强制通知栈停留在 NUMBER(2) 折叠态，底部锁屏岛取代原厂卡片与「● N 个通知」，仅展示非音乐通知
             if (inMusicKeyguard) {
+                if (!expanded && !expandAfterMusicKeyguardExit) {
+                    Island.collapseStackForMusicKeyguard()
+                }
                 val nonMusicCards = allCards.filter { it.tier != CardTier.MUSIC }
                 cards = nonMusicCards
                 shouldHideStack = false
