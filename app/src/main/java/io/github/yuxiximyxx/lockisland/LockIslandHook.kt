@@ -1,26 +1,50 @@
 package io.github.yuxiximyxx.lockisland
 
+import android.animation.ValueAnimator
 import android.app.KeyguardManager
 import android.app.Notification
-import android.app.PendingIntent
 import android.content.Context
+import android.content.res.Resources
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.CornerPathEffect
+import android.graphics.LinearGradient
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.service.notification.StatusBarNotification
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -28,87 +52,1347 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 荣耀锁屏岛 v0.1.0（探针+第一版）。
- * 已实证类名（HonorShadeClock 反编译核实）：NotificationPanelView、
- * NotificationStackScrollLayout、StatusBarStateControllerImpl.setState
- * 状态值 0=SHADE 1=KEYGUARD 2=SHADE_LOCKED 3=FS_USRSW。
- * 锁屏通知容器/快捷区结构靠运行时探针转储（lockisland_probe.log），不猜。
- * 岛挂在面板底部覆盖层；通知数据从通知栈行反射取 StatusBarNotification；
- * 隐藏原列表可开关回退；异常全回退原锁屏。
+ * 荣耀锁屏岛 v0.5.0。
+ * 所有 Hook 点均由 Magic7 Pro (MagicOS 11.0.0.125) SystemUI.apk 反编译与真机日志实证：
+ * - NotificationShadeWindowView / NotificationPanelView / NotificationStackScrollLayout
+ * - StatusBarStateControllerImpl.setState (0=SHADE 1=KEYGUARD 2=SHADE_LOCKED 3=FS_USRSW)
+ * - HnColumeContainer 同级控中/通知中心节点：
+ *   HnControlCenterScrollView / HnControlCenterHeader / HnNotificationCenterHeader
+ * - 底部快捷区：BottomToolsParentLayout / FlashlightToolLayout / BottomToolsLayout
+ * - 时钟避让全链路统一拦截（常驻：收起态不避让、展开态平滑避让）：
+ *   HwNotificationAreaCounterImpl.updateTopPosition / HwStackScrollAlgorithmImpl.getNtfTopPosition /
+ *   KgInfoViewContainer.isClockNeedScaleInLockScreen & onTopPositionChanged
+ * - 锁屏通知指纹避让双点拦截（默认开启「关闭锁屏通知指纹避让」，可在设置页自由开关）：
+ *   HwNotificationAreaCounterImpl.countUpperTypeBottom(int, int) & setArea(int, int, boolean)
+ * - 音乐锁屏：HnMediaControlPanelImpl (bindPlayer / enterMusicKeyGuard) & MusicKeyguardController (changeMode / forceExitMusicKeyguard)
+ * - 荣耀实况卡片（外卖/打车/航班等）：DynamicCardView + NotificationCenterCardManager.dynamicCardMap
+ *   (InteractionDynamicCardRecord.displayInfo.capsuleInfo.capsuleData / NotificationDynamicCardRecord.sbn)
+ * - 锁屏通知下滑折叠与“数量”胶囊接管：
+ *   HwStackScrollAlgorithmImpl.onKeyguardStackDragReleaseTouch / updateKeyguardNtfState
+ *   KeyguardNotificationCountView (applyViewState / setAlpha / onTouchEvent)
+ *
+ * v0.5.0 实况通知接入、下滑收起替换“数量”与音乐锁屏全面接管：
+ * 1. 接入荣耀自研 DynamicCardView 实况通知（外卖/打车/航班等）至「音乐 > 实况 > 普通」队列：
+ *    主标题展示实时进度，副标题展示来源与状态，左图自动提取实况图标，点胶囊展开原厂通知列表（含完整实况卡）；
+ * 2. 展开系统通知后向下滑动触发原厂“数量”折叠时，拦截并平滑收起回锁屏岛，同时移除点空白处收起（避免误触）；
+ * 3. 全场景屏蔽原厂 KeyguardNotificationCountView（● N 个通知）；
+ * 4. 音乐锁屏界面底部由锁屏岛接管，仅展示「非音乐通知」（实况 > 普通，无则自动隐藏），点击退出音乐锁屏并直接展开通知列表。
  */
 class LockIslandHook : IXposedHookLoadPackage {
     companion object {
         private const val TAG = "[LockIsland]"
         private val LOG_FILE = File("/sdcard/Download/lockisland_probe.log")
+        const val WINDOW_CLASS = "com.android.systemui.statusbar.phone.NotificationShadeWindowView"
         const val PANEL_CLASS = "com.android.systemui.statusbar.phone.NotificationPanelView"
         const val STACK_CLASS = "com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout"
+        const val HW_STACK_CLASS = "com.android.systemui.statusbar.notification.stack.HwNotificationStackScrollLayoutImpl"
+        const val EXPANDABLE_VIEW_CLASS = "com.android.systemui.statusbar.notification.row.ExpandableView"
         const val STATE_CLASS = "com.android.systemui.statusbar.StatusBarStateControllerImpl"
+        const val AREA_COUNTER_CLASS = "com.android.systemui.statusbar.notification.HwNotificationAreaCounterImpl"
+        const val STACK_ALGO_CLASS = "com.android.systemui.statusbar.notification.HwStackScrollAlgorithmImpl"
+        const val COUNT_VIEW_CLASS = "com.android.systemui.statusbar.notification.keyguard.KeyguardNotificationCountView"
+        const val KG_INFO_CONTAINER_CLASS = "com.hihonor.keyguard.view.widget.KgInfoViewContainer"
+        const val CLOCK_VIEW_PARENT_CLASS = "com.hihonor.keyguard.view.widget.ClockViewParent"
+        const val MARGIN_RECORDER_CLASS = "com.hihonor.keyguard.amazinglockscreen.MarginRecorder"
+        const val MEDIA_PANEL_CLASS = "com.android.systemui.media.HnMediaControlPanelImpl"
+        const val MUSIC_KEYGUARD_CLASS = "com.hihonor.keyguard.MusicKeyguardController"
+        const val DYNAMIC_CARD_VIEW_CLASS = "com.hihonor.systemui.dynamicserver.view.DynamicCardView"
+        const val DYNAMIC_CARD_MANAGER_CLASS = "com.hihonor.systemui.dynamicserver.manager.NotificationCenterCardManager"
+        const val INTERACTION_CARD_RECORD_CLASS = "com.hihonor.systemui.dynamicserver.record.InteractionDynamicCardRecord"
+        const val NOTIF_CARD_RECORD_CLASS = "com.hihonor.systemui.dynamicserver.record.NotificationDynamicCardRecord"
+        const val WALLPAPER_EDITOR_PKG = "com.hihonor.wallpapereditor"
+        const val FINGERPRINT_MANAGER_EX_CLASS = "com.hihonor.android.hardware.fingerprint.FingerprintManagerEx"
+        const val FINGERPRINT_MANAGER_CLASS = "android.hardware.fingerprint.FingerprintManager"
+
         @Volatile var statusBarState = -1
+        @Volatile var systemUiClassLoader: ClassLoader? = null
+
         fun diag(msg: String) {
-            try { XposedBridge.log("$TAG $msg") } catch (t: Throwable) {}
-            try { synchronized(LOG_FILE) { LOG_FILE.appendText("$TAG $msg\n") } } catch (t: Throwable) {}
+            try { XposedBridge.log("$TAG $msg") } catch (_: Throwable) {}
+            try { synchronized(LOG_FILE) { LOG_FILE.appendText("$TAG $msg\n") } } catch (_: Throwable) {}
+        }
+    }
+
+    private fun findDeclaredDispatchTouch(cls: Class<*>): Class<*>? {
+        var c: Class<*>? = cls
+        while (c != null && c.name.startsWith("com.android.systemui.")) {
+            try {
+                c.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java)
+                return c
+            } catch (_: NoSuchMethodException) {}
+            c = c.superclass
+        }
+        return null
+    }
+
+    private fun hookWallpaperEditor(lpparam: XC_LoadPackage.LoadPackageParam) {
+        val initCfg = Config.read()
+        diag("=== HonorLockIsland v${BuildConfig.VERSION_NAME} loaded in $WALLPAPER_EDITOR_PKG (noFpAvoid=${initCfg.disableFingerprintAvoidance}) ===")
+        var cachedCfg = initCfg
+        var lastReadMs = System.currentTimeMillis()
+        fun shouldBypassFp(): Boolean {
+            val now = System.currentTimeMillis()
+            if (now - lastReadMs > 500L) {
+                cachedCfg = Config.read()
+                lastReadMs = now
+            }
+            return cachedCfg.enabled && cachedCfg.disableFingerprintAvoidance
+        }
+
+        // 仅在壁纸/锁屏编辑器进程内拦截 hasEnrolledFingerprints，
+        // 让 com.hihonor.gallery.wallpaper.clock.q0.g() 走无指纹避让分支，不影响系统真实指纹解锁与「指纹样式」入口
+        try {
+            val fpExCls = XposedHelpers.findClass(FINGERPRINT_MANAGER_EX_CLASS, lpparam.classLoader)
+            XposedBridge.hookAllMethods(fpExCls, "hasEnrolledFingerprints", object : XC_MethodHook() {
+                override fun beforeHookedMethod(p: MethodHookParam) {
+                    if (shouldBypassFp()) {
+                        p.result = false
+                    }
+                }
+            })
+            diag("probe[we]: FingerprintManagerEx.hasEnrolledFingerprints hooked")
+        } catch (t: Throwable) {
+            diag("probe[we]: FingerprintManagerEx hook skipped: ${t.message}")
+        }
+
+        try {
+            val fpCls = XposedHelpers.findClass(FINGERPRINT_MANAGER_CLASS, lpparam.classLoader)
+            XposedBridge.hookAllMethods(fpCls, "hasEnrolledFingerprints", object : XC_MethodHook() {
+                override fun beforeHookedMethod(p: MethodHookParam) {
+                    if (shouldBypassFp()) {
+                        p.result = false
+                    }
+                }
+            })
+            diag("probe[we]: FingerprintManager.hasEnrolledFingerprints hooked")
+        } catch (t: Throwable) {
+            diag("probe[we]: FingerprintManager hook skipped: ${t.message}")
         }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
+        if (lpparam.packageName == WALLPAPER_EDITOR_PKG) {
+            hookWallpaperEditor(lpparam)
+            return
+        }
         if (lpparam.packageName != "com.android.systemui") return
-        diag("=== HonorLockIsland v${BuildConfig.VERSION_NAME} loaded ===")
-        // 状态门控
+        systemUiClassLoader = lpparam.classLoader
+        Island.globalCfg = Config.read()
+        diag("=== HonorLockIsland v${BuildConfig.VERSION_NAME} loaded (noFpAvoid=${Island.globalCfg.disableFingerprintAvoidance}) ===")
+
+        // 1. 状态门控
         try {
             val cls = XposedHelpers.findClass(STATE_CLASS, lpparam.classLoader)
-            XposedHelpers.findAndHookMethod(cls, "setState", Int::class.javaPrimitiveType,
+            XposedHelpers.findAndHookMethod(
+                cls, "setState", Int::class.javaPrimitiveType,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
-                        // 进入 KEYGUARD 同步预隐藏，赶在亮屏首帧渲染前
-                        Island.onStateEntering(p.args[0] as Int)
+                        val nextState = p.args[0] as Int
+                        statusBarState = nextState
+                        Island.onStateEntering(nextState)
                     }
                     override fun afterHookedMethod(p: MethodHookParam) {
                         statusBarState = p.args[0] as Int
                         Island.onStateChanged()
                     }
-                })
+                }
+            )
             diag("probe: state controller hooked")
         } catch (t: Throwable) { diag("probe: state controller missing: ${t.message}") }
-        // 通知栈挂载点
+
+        // 2. 窗口顶层触摸分流
+        var touchHooked = false
+        for (targetName in listOf(WINDOW_CLASS, PANEL_CLASS)) {
+            if (touchHooked) break
+            try {
+                val cls = XposedHelpers.findClass(targetName, lpparam.classLoader)
+                val owner = findDeclaredDispatchTouch(cls)
+                if (owner != null) {
+                    XposedHelpers.findAndHookMethod(
+                        owner, "dispatchTouchEvent", MotionEvent::class.java,
+                        object : XC_MethodHook() {
+                            override fun beforeHookedMethod(p: MethodHookParam) {
+                                val ev = p.args[0] as? MotionEvent ?: return
+                                val host = p.thisObject as? View ?: return
+                                if (Island.dispatchTouchIfHit(host, ev)) {
+                                    p.result = true
+                                }
+                            }
+                        }
+                    )
+                    touchHooked = true
+                    diag("probe: touch dispatch hooked on ${owner.name}")
+                }
+            } catch (t: Throwable) {
+                diag("probe: touch hook skipped for $targetName: ${t.message}")
+            }
+        }
+
+        // 3. 锁屏通知区：时钟避让 + 屏下指纹避让双点拦截
+        try {
+            val areaCls = XposedHelpers.findClass(AREA_COUNTER_CLASS, lpparam.classLoader)
+            XposedBridge.hookAllConstructors(areaCls, object : XC_MethodHook() {
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    Island.bindAreaCounter(p.thisObject)
+                }
+            })
+            XposedHelpers.findAndHookMethod(
+                areaCls,
+                "updateTopPosition",
+                Int::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        Island.onUpdateTopPosition(p)
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                areaCls,
+                "countUpperTypeBottom",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        Island.onCountUpperTypeBottom(p)
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                areaCls,
+                "setArea",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        Island.onSetArea(p)
+                    }
+                }
+            )
+            diag("probe: HwNotificationAreaCounterImpl hooks installed (top + countUpperTypeBottom + setArea)")
+        } catch (t: Throwable) {
+            diag("probe: area counter hook failed: ${t.message}")
+        }
+
+        try {
+            val algoCls = XposedHelpers.findClass(STACK_ALGO_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                algoCls,
+                "getNtfTopPosition",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        Island.bindStackAlgo(p.thisObject)
+                        Island.onGetNtfTopPosition(p)
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                algoCls,
+                "onKeyguardStackDragReleaseTouch",
+                Float::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        Island.bindStackAlgo(p.thisObject)
+                        Island.onKeyguardStackDragReleaseTouch(p)
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                algoCls,
+                "updateKeyguardNtfState",
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        Island.bindStackAlgo(p.thisObject)
+                        Island.onUpdateKeyguardNtfState(p)
+                    }
+                }
+            )
+            try {
+                val expViewCls = XposedHelpers.findClass(EXPANDABLE_VIEW_CLASS, lpparam.classLoader)
+                XposedHelpers.findAndHookMethod(
+                    algoCls,
+                    "isResidentRowForNumber",
+                    expViewCls,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(p: MethodHookParam) {
+                            val row = p.args[0] as? View ?: return
+                            if (Island.shouldFoldNonMediaRowInMusicKeyguard(row)) {
+                                p.result = false
+                            }
+                        }
+                    }
+                )
+            } catch (t: Throwable) {
+                diag("probe: isResidentRowForNumber hook failed: ${t.message}")
+            }
+            diag("probe: HwStackScrollAlgorithmImpl hooks installed (top + dragRelease + updateNtfState + residentRow)")
+        } catch (t: Throwable) {
+            diag("probe: stack algo hook failed: ${t.message}")
+        }
+
+        try {
+            val hwStackCls = XposedHelpers.findClass(HW_STACK_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                hwStackCls,
+                "isNtfFullyFolded",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        if (Island.shouldSuppressClockScaleNow()) {
+                            p.result = true
+                        }
+                    }
+                }
+            )
+            diag("probe: HwNotificationStackScrollLayoutImpl.isNtfFullyFolded hooked")
+        } catch (t: Throwable) {
+            diag("probe: isNtfFullyFolded hook failed: ${t.message}")
+        }
+
+        try {
+            val countCls = XposedHelpers.findClass(COUNT_VIEW_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                countCls,
+                "setAlpha",
+                Float::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        if (Island.shouldSuppressNativeCountView()) {
+                            p.args[0] = 0f
+                        }
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                countCls,
+                "applyViewState",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        val v = p.thisObject as? View ?: return
+                        if (Island.shouldSuppressNativeCountView()) {
+                            v.alpha = 0f
+                            v.visibility = View.INVISIBLE
+                        }
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                countCls,
+                "onTouchEvent",
+                MotionEvent::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        if (Island.shouldSuppressNativeCountView()) {
+                            p.result = false
+                        }
+                    }
+                }
+            )
+            diag("probe: KeyguardNotificationCountView suppression hooks installed")
+        } catch (t: Throwable) {
+            diag("probe: KeyguardNotificationCountView hook failed: ${t.message}")
+        }
+
+        try {
+            val kgInfoCls = XposedHelpers.findClass(KG_INFO_CONTAINER_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                kgInfoCls,
+                "isClockNeedScaleInLockScreen",
+                Float::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        if (Island.shouldSuppressClockScaleNow()) {
+                            p.result = false
+                        }
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                kgInfoCls,
+                "getCoefficientInLockScreen",
+                Float::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        if (!Island.shouldSuppressClockScaleNow()) return
+                        try {
+                            val clock = XposedHelpers.getObjectField(p.thisObject, "mClockViewContainer")
+                            if (clock != null) {
+                                val custom = XposedHelpers.callMethod(clock, "getCoefficientCustom") as? Float
+                                if (custom != null) p.result = custom
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                kgInfoCls,
+                "getClockResetTranslationY",
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        val isInFsa = p.args.getOrNull(1) as? Boolean ?: false
+                        if (!isInFsa && Island.shouldSuppressClockScaleNow()) {
+                            p.result = 0f
+                        }
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                kgInfoCls,
+                "onTopPositionChanged",
+                Int::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                String::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        Island.onKgInfoTopPositionChanged(p)
+                    }
+                }
+            )
+            diag("probe: KgInfoViewContainer clock scale, NoLimitZoom coeff, transY & top hooks installed")
+        } catch (t: Throwable) {
+            diag("probe: KgInfoViewContainer hook failed: ${t.message}")
+        }
+
+        // 3b. 锁屏时钟与百变主题指纹避让解除（不影响实际屏下指纹图标与解锁功能）
+        try {
+            val clockParentCls = XposedHelpers.findClass(CLOCK_VIEW_PARENT_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                clockParentCls,
+                "getPositionY",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        Island.onClockGetPositionY(p)
+                    }
+                }
+            )
+            diag("probe: ClockViewParent.getPositionY fingerprint-clamp bypass hooked")
+        } catch (t: Throwable) {
+            diag("probe: ClockViewParent hook failed: ${t.message}")
+        }
+
+        try {
+            val marginCls = XposedHelpers.findClass(MARGIN_RECORDER_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                marginCls,
+                "addFingerArea",
+                Context::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        val cfg = Island.globalCfg
+                        if (cfg.enabled && cfg.disableFingerprintAvoidance) {
+                            p.result = null
+                        }
+                    }
+                }
+            )
+            diag("probe: MarginRecorder.addFingerArea bypass hooked")
+        } catch (t: Throwable) {
+            diag("probe: MarginRecorder hook skipped: ${t.message}")
+        }
+
+        // 4. 音乐锁屏模式切换拦截
+        try {
+            val mkCls = XposedHelpers.findClass(MUSIC_KEYGUARD_CLASS, lpparam.classLoader)
+            XposedBridge.hookAllMethods(mkCls, "changeMode", object : XC_MethodHook() {
+                override fun beforeHookedMethod(p: MethodHookParam) {
+                    val modeName = p.args.firstOrNull()?.toString() ?: return
+                    Island.onMusicKeyguardModeChanging(modeName)
+                }
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    val modeName = p.args.firstOrNull()?.toString() ?: return
+                    Island.onMusicKeyguardModeChanged(modeName)
+                }
+            })
+            Island.musicKeyguardHooked = true
+            diag("probe: MusicKeyguardController.changeMode hooked")
+        } catch (t: Throwable) {
+            diag("probe: MusicKeyguardController hook failed: ${t.message}")
+        }
+
+        // 5. 捕获荣耀原生媒体面板
+        try {
+            val mediaCls = XposedHelpers.findClass(MEDIA_PANEL_CLASS, lpparam.classLoader)
+            XposedBridge.hookAllMethods(mediaCls, "bindPlayer", object : XC_MethodHook() {
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    val data = p.args.firstOrNull()
+                    Island.onMediaPanelBound(p.thisObject, data)
+                }
+            })
+            diag("probe: HnMediaControlPanelImpl.bindPlayer hooked")
+        } catch (t: Throwable) {
+            diag("probe: media panel hook failed: ${t.message}")
+        }
+
+        // 6. 通知栈挂载点
         try {
             val stackCls = XposedHelpers.findClass(STACK_CLASS, lpparam.classLoader)
             diag("probe: stack class found")
-            XposedHelpers.findAndHookMethod(stackCls, "onAttachedToWindow",
+            XposedHelpers.findAndHookMethod(
+                stackCls, "onAttachedToWindow",
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(p: MethodHookParam) {
                         val stack = p.thisObject as? ViewGroup ?: return
                         Island.attach(stack)
                     }
-                })
+                }
+            )
         } catch (t: Throwable) { diag("probe: stack class missing: ${t.message}") }
-        try {
-            XposedHelpers.findClass(PANEL_CLASS, lpparam.classLoader)
-            diag("probe: panel class found")
-        } catch (t: Throwable) { diag("probe: panel class missing: ${t.message}") }
     }
 }
 
-private data class NotifItem(val sbn: StatusBarNotification) {
+private enum class CardTier(val priority: Int) {
+    MUSIC(0),   // 1. 音乐通知
+    LIVE(1),    // 2. 实况通知
+    NORMAL(2),  // 3. 普通通知
+}
+
+private data class NotifItem(
+    val sbn: StatusBarNotification,
+    val rowView: View?,
+    val rowRedacted: Boolean?,
+) {
     val title: String get() = sbn.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
     val text: String get() = sbn.notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+
+    fun isMediaTransport(): Boolean {
+        val n = sbn.notification
+        if (n.category == Notification.CATEGORY_TRANSPORT) return true
+        return try {
+            @Suppress("DEPRECATION")
+            n.extras?.get("android.mediaSession") != null
+        } catch (_: Throwable) { false }
+    }
+
+    fun isLiveNotification(): Boolean {
+        val n = sbn.notification
+        val extras = n.extras
+        if ((n.flags and 0x00080000) != 0) return true
+        try {
+            val promoted = XposedHelpers.callMethod(n, "hasPromotableCharacteristics") as? Boolean
+            if (promoted == true) return true
+        } catch (_: Throwable) {}
+        if (extras != null) {
+            try {
+                for (k in extras.keySet()) {
+                    val lk = k.lowercase()
+                    if (lk.contains("capsule") || lk.contains("smart_island") ||
+                        lk.contains("live_notification") || lk.contains("promoted_ongoing")
+                    ) {
+                        return true
+                    }
+                }
+                if (extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) ||
+                    extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false)
+                ) return true
+            } catch (_: Throwable) {}
+        }
+        when (n.category) {
+            Notification.CATEGORY_NAVIGATION,
+            Notification.CATEGORY_CALL,
+            Notification.CATEGORY_ALARM,
+            Notification.CATEGORY_STOPWATCH,
+            Notification.CATEGORY_PROGRESS,
+            Notification.CATEGORY_WORKOUT,
+            Notification.CATEGORY_LOCATION_SHARING -> return true
+        }
+        val ongoing = (n.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        if (ongoing && extras != null) {
+            val max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+            if (max > 0) return true
+        }
+        return false
+    }
+}
+
+private data class DynamicLiveItem(
+    val key: String,
+    val pkg: String,
+    val title: String,
+    val subtitle: String,
+    val postTime: Long,
+    val cardView: View?,
+    val icon: android.graphics.drawable.Icon?,
+    val brandColor: Int,
+    val backingSbnKey: String? = null,
+)
+
+private data class IslandCard(
+    val id: String,
+    val tier: CardTier,
+    val pkg: String,
+    val title: String,
+    val subtitle: String,
+    val postTime: Long,
+    val media: MediaController? = null,
+    val playing: Boolean = false,
+    val notif: NotifItem? = null,
+    val live: DynamicLiveItem? = null,
+    val secret: Boolean = false,
+)
+
+/**
+ * 液态玻璃胶囊容器：
+ * - 更通透偏亮的液态玻璃基底 + 斜向折射高光描边（贴近荣耀原生通知卡片反光质感）；
+ * - 左侧封面/通知图标专属取色氛围光（常态柔和微光，按压封面/图标时绽放）；
+ * - 通用手指触点径向流光（RadialGradient 随触点平滑移动 + 边框高光提亮）。
+ */
+private class LiquidGlassCapsuleView(
+    context: Context,
+    private val isBackDeck: Boolean = false,
+) : FrameLayout(context) {
+    private val density = context.resources.displayMetrics.density
+    private val pillRect = RectF()
+    private val clipPath = Path()
+
+    private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    private var glowX = 0f
+    private var glowY = 0f
+    private var glowIntensity = 0f
+    private var auraBoost = 0f
+    private var rimBoost = 0f
+    private var auraColor = Color.rgb(170, 215, 255)
+    private var glowAnim: ValueAnimator? = null
+    private var auraAnim: ValueAnimator? = null
+    private var lastW = 0
+    private var lastH = 0
+
+    init {
+        setWillNotDraw(false)
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, view.height / 2f)
+            }
+        }
+        clipToOutline = true
+    }
+
+    fun setAccentColor(color: Int) {
+        if (auraColor != color) {
+            auraColor = color
+            invalidate()
+        }
+    }
+
+    fun onPressDown(localX: Float, localY: Float, onIconArea: Boolean) {
+        if (isBackDeck) return
+        glowX = localX
+        glowY = localY
+        animateGlow(1f, 110L)
+        if (onIconArea) animateAura(1f, 130L)
+    }
+
+    fun onPressMove(localX: Float, localY: Float) {
+        if (isBackDeck) return
+        glowX = localX
+        glowY = localY
+        invalidate()
+    }
+
+    fun onPressEnd() {
+        if (isBackDeck) return
+        animateGlow(0f, 240L)
+        animateAura(0f, 260L)
+    }
+
+    fun setPullHighlight(progress: Float) {
+        rimBoost = progress.coerceIn(0f, 1f)
+        invalidate()
+    }
+
+    private fun animateGlow(target: Float, durationMs: Long) {
+        glowAnim?.cancel()
+        glowAnim = ValueAnimator.ofFloat(glowIntensity, target).apply {
+            duration = durationMs
+            addUpdateListener {
+                glowIntensity = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    private fun animateAura(target: Float, durationMs: Long) {
+        auraAnim?.cancel()
+        auraAnim = ValueAnimator.ofFloat(auraBoost, target).apply {
+            duration = durationMs
+            addUpdateListener {
+                auraBoost = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    private fun rebuildStaticShaders(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val fw = w.toFloat()
+        val fh = h.toFloat()
+        if (isBackDeck) {
+            // 背板：略柔和、半透明亮银烟玻璃
+            bodyPaint.shader = LinearGradient(
+                0f, 0f, 0f, fh,
+                intArrayOf(Color.argb(72, 90, 102, 120), Color.argb(96, 30, 36, 46)),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            sheenPaint.shader = LinearGradient(
+                0f, 0f, 0f, fh * 0.55f,
+                intArrayOf(Color.argb(36, 255, 255, 255), Color.argb(0, 255, 255, 255)),
+                null,
+                Shader.TileMode.CLAMP
+            )
+        } else {
+            // 主胶囊：更通透偏亮的液态玻璃（对齐荣耀原生通知卡片通透反光质感）
+            bodyPaint.shader = LinearGradient(
+                0f, 0f, 0f, fh,
+                intArrayOf(
+                    Color.argb(86, 120, 134, 152),
+                    Color.argb(74, 48, 56, 68),
+                    Color.argb(98, 28, 34, 44),
+                ),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            sheenPaint.shader = LinearGradient(
+                0f, 0f, 0f, fh * 0.56f,
+                intArrayOf(Color.argb(66, 255, 255, 255), Color.argb(8, 255, 255, 255), Color.argb(0, 255, 255, 255)),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        lastW = w
+        lastH = h
+        rebuildStaticShaders(w, h)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return
+        if (w != lastW || h != lastH) {
+            lastW = w; lastH = h
+            rebuildStaticShaders(w, h)
+        }
+        val fw = w.toFloat()
+        val fh = h.toFloat()
+        val radius = fh / 2f
+
+        pillRect.set(0f, 0f, fw, fh)
+        clipPath.reset()
+        clipPath.addRoundRect(pillRect, radius, radius, Path.Direction.CW)
+
+        canvas.save()
+        canvas.clipPath(clipPath)
+
+        // 1. 亮透液态玻璃基底 + 顶部弧面高光反光
+        canvas.drawRoundRect(pillRect, radius, radius, bodyPaint)
+        canvas.drawRoundRect(pillRect, radius, radius, sheenPaint)
+
+        // 2. 左侧封面/通知图标专属取色氛围光（常态轻雾彩光，按压封面/图标时明显绽放）
+        if (!isBackDeck) {
+            val auraCx = fh * 0.52f
+            val auraCy = fh * 0.5f
+            val auraRadius = fh * (0.95f + 0.45f * auraBoost)
+            val baseAlpha = (54 + (92 * auraBoost).toInt()).coerceIn(0, 175)
+            val midAlpha = (baseAlpha * 0.42f).toInt()
+            val cCenter = Color.argb(baseAlpha, Color.red(auraColor), Color.green(auraColor), Color.blue(auraColor))
+            val cMid = Color.argb(midAlpha, Color.red(auraColor), Color.green(auraColor), Color.blue(auraColor))
+            val cEdge = Color.argb(0, Color.red(auraColor), Color.green(auraColor), Color.blue(auraColor))
+            auraPaint.shader = RadialGradient(
+                auraCx, auraCy, auraRadius,
+                intArrayOf(cCenter, cMid, cEdge),
+                floatArrayOf(0f, 0.52f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(auraCx, auraCy, auraRadius, auraPaint)
+        }
+
+        // 3. 通用手指触点径向流光（按压/拖动时跟手柔光）
+        if (!isBackDeck && glowIntensity > 0.01f) {
+            val gRadius = fh * 1.45f
+            val centerAlpha = (118 * glowIntensity).toInt().coerceIn(0, 140)
+            val midAlpha = (46 * glowIntensity).toInt().coerceIn(0, 70)
+            glowPaint.shader = RadialGradient(
+                glowX, glowY, gRadius,
+                intArrayOf(
+                    Color.argb(centerAlpha, 255, 255, 255),
+                    Color.argb(midAlpha, 225, 240, 255),
+                    Color.argb(0, 255, 255, 255),
+                ),
+                floatArrayOf(0f, 0.48f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(glowX, glowY, gRadius, glowPaint)
+        }
+
+        canvas.restore()
+
+        // 4. 液态玻璃斜向折射高光描边（左上亮→中柔→右下微反光，按压或上拉时进一步提亮）
+        val boost = Math.max(glowIntensity * 0.7f, rimBoost)
+        val strokeW = (if (isBackDeck) 0.75f else (0.95f + 0.35f * boost)) * density
+        val topLeftA = (if (isBackDeck) 84 else (142 + (78 * boost).toInt())).coerceAtMost(235)
+        val midA = (if (isBackDeck) 26 else (44 + (48 * boost).toInt())).coerceAtMost(130)
+        val botRightA = (if (isBackDeck) 62 else (112 + (68 * boost).toInt())).coerceAtMost(200)
+        rimPaint.strokeWidth = strokeW
+        rimPaint.shader = LinearGradient(
+            0f, 0f, fw, fh,
+            intArrayOf(
+                Color.argb(topLeftA, 255, 255, 255),
+                Color.argb(midA, 220, 235, 255),
+                Color.argb(botRightA, 255, 255, 255),
+            ),
+            floatArrayOf(0f, 0.5f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        val inset = strokeW / 2f
+        pillRect.set(inset, inset, fw - inset, fh - inset)
+        canvas.drawRoundRect(pillRect, radius - inset, radius - inset, rimPaint)
+    }
+}
+
+/** 原生质感圆角矢量播放/暂停图标 */
+private class PlayPauseDrawable(private var playing: Boolean) : Drawable() {
+    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(245, 255, 255, 255)
+        style = Paint.Style.FILL
+    }
+    private val playPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(245, 255, 255, 255)
+        style = Paint.Style.FILL
+    }
+    private val rect = RectF()
+    private val path = Path()
+    private var lastEffectSize = -1f
+
+    fun setPlaying(isPlaying: Boolean) {
+        if (playing != isPlaying) {
+            playing = isPlaying
+            invalidateSelf()
+        }
+    }
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        if (w <= 0f || h <= 0f) return
+        val cx = b.exactCenterX()
+        val cy = b.exactCenterY()
+        val iconSize = Math.min(w, h) * 0.78f
+        if (playing) {
+            val barW = iconSize * 0.24f
+            val barH = iconSize * 0.84f
+            val gap = iconSize * 0.26f
+            val r = barW * 0.5f
+            rect.set(cx - gap / 2f - barW, cy - barH / 2f, cx - gap / 2f, cy + barH / 2f)
+            canvas.drawRoundRect(rect, r, r, barPaint)
+            rect.set(cx + gap / 2f, cy - barH / 2f, cx + gap / 2f + barW, cy + barH / 2f)
+            canvas.drawRoundRect(rect, r, r, barPaint)
+        } else {
+            if (Math.abs(iconSize - lastEffectSize) > 0.5f) {
+                lastEffectSize = iconSize
+                playPaint.pathEffect = CornerPathEffect(iconSize * 0.14f)
+            }
+            val halfH = iconSize * 0.46f
+            val halfW = iconSize * 0.42f
+            val offsetX = iconSize * 0.07f
+            path.reset()
+            path.moveTo(cx - halfW + offsetX, cy - halfH)
+            path.lineTo(cx + halfW + offsetX, cy)
+            path.lineTo(cx - halfW + offsetX, cy + halfH)
+            path.close()
+            canvas.drawPath(path, playPaint)
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {
+        barPaint.alpha = alpha
+        playPaint.alpha = alpha
+        invalidateSelf()
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        barPaint.colorFilter = colorFilter
+        playPaint.colorFilter = colorFilter
+        invalidateSelf()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
 private object Island {
     private val controllers = WeakHashMap<ViewGroup, Controller>()
+    private val sbnFieldCache = ConcurrentHashMap<Class<*>, List<Field>>()
+    private val entryFieldCache = ConcurrentHashMap<Class<*>, List<Field>>()
+
+    // 通知区 / 时钟与指纹避让 / 锁屏折叠算法状态
+    @Volatile private var areaCounterRef: WeakReference<Any>? = null
+    @Volatile private var stackAlgoRef: WeakReference<Any>? = null
+    @Volatile private var lastRealTop: Int = -1
+    @Volatile private var internalTopPush = false
+    @Volatile private var internalNtfStateUpdate = false
+    @Volatile var globalCfg: Config.Cfg = Config.Cfg()
+    @Volatile private var lastLoggedFpArea = ""
+    @Volatile private var lastLoggedLiveSig = ""
+
+    // 荣耀音乐锁屏模式状态
+    @Volatile var musicKeyguardHooked = false
+    @Volatile private var musicKeyguardActive = false
+
+    // 荣耀原生媒体面板状态
+    @Volatile private var mediaPanelRef: WeakReference<Any>? = null
+    @Volatile private var mediaDataRef: WeakReference<Any>? = null
+
+    private val OVERLAY_SIBLING_CLASSES = setOf(
+        "com.android.systemui.controllercenter.HnControlCenterScrollView",
+        "com.android.systemui.controllercenter.HnControlCenterHeader",
+        "com.android.systemui.statusbar.notification.header.HnNotificationCenterHeader",
+    )
+
+    fun bindAreaCounter(counter: Any) {
+        areaCounterRef = WeakReference(counter)
+    }
+
+    fun bindStackAlgo(algo: Any) {
+        stackAlgoRef = WeakReference(algo)
+    }
+
+    private fun anyShadeOverlayOpen(): Boolean {
+        val list = synchronized(controllers) { controllers.values.toList() }
+        return list.any { it.isShadeOverlayOpenPublic() }
+    }
+
+    fun shouldSuppressNativeCountView(): Boolean {
+        if (!globalCfg.enabled || !globalCfg.hideOriginal) return false
+        if (LockIslandHook.statusBarState != 1) return false
+        if (anyShadeOverlayOpen()) return false
+        return true
+    }
+
+    /** 音乐锁屏下：放行音乐播放器卡（MediaContainerView），将其余常驻卡（外卖等 DynamicCardView / 新通知）收进锁屏岛 */
+    fun shouldFoldNonMediaRowInMusicKeyguard(row: View): Boolean {
+        if (!globalCfg.enabled || !globalCfg.hideOriginal) return false
+        if (LockIslandHook.statusBarState != 1) return false
+        if (!isInMusicKeyguardMode()) return false
+        if (anyShadeOverlayOpen()) return false
+        val name = row.javaClass.name
+        return !name.contains("MediaContainer")
+    }
+
+    fun resetStackAlgoDragProgress() {
+        val algo = stackAlgoRef?.get() ?: return
+        try {
+            val stateObj = XposedHelpers.getObjectField(algo, "mHwAlgorithmState")
+            if (stateObj != null) {
+                XposedHelpers.setFloatField(stateObj, "mKeyguardNtfTranslationProgress", 0f)
+            }
+            val hwStack = XposedHelpers.getObjectField(algo, "mHwStackScrollLayout")
+            if (hwStack != null) {
+                XposedHelpers.callMethod(hwStack, "requestHostViewUpdate")
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /** 展开锁屏通知前，确保 HwStackScrollAlgorithmImpl 不停留在 NUMBER(2) 数量态 */
+    fun unfoldKeyguardStackIfNeeded(preferList: Boolean = false) {
+        val algo = stackAlgoRef?.get() ?: return
+        try {
+            val stateObj = XposedHelpers.getObjectField(algo, "mHwAlgorithmState") ?: return
+            val curState = XposedHelpers.getIntField(stateObj, "mKeyguardNtfState")
+            if (curState == 2) {
+                val style = try {
+                    val ctrl = XposedHelpers.getObjectField(algo, "mKeyguardNtfController")
+                    if (ctrl != null) XposedHelpers.callMethod(ctrl, "getKeyguardNtfStyle") as? Int ?: 1
+                    else 1
+                } catch (_: Throwable) { 1 }
+                val target = if (!preferList && style == 3) 3 else 1
+                internalNtfStateUpdate = true
+                try {
+                    XposedHelpers.callMethod(algo, "updateKeyguardNtfState", target, "lockisland expand")
+                    XposedHelpers.setFloatField(stateObj, "mKeyguardNtfTranslationProgress", 0f)
+                    val hwStack = XposedHelpers.getObjectField(algo, "mHwStackScrollLayout")
+                    if (hwStack != null) {
+                        XposedHelpers.callMethod(hwStack, "requestHostViewUpdate")
+                    }
+                    LockIslandHook.diag("fold: unfolded keyguard stack 2 -> $target (sysStyle=$style)")
+                } finally {
+                    internalNtfStateUpdate = false
+                }
+            }
+        } catch (t: Throwable) {
+            LockIslandHook.diag("unfoldKeyguardStackIfNeeded failed: ${t.message}")
+        }
+    }
+
+    fun onKeyguardStackDragReleaseTouch(p: XC_MethodHook.MethodHookParam) {
+        if (!globalCfg.enabled || !globalCfg.hideOriginal) return
+        if (LockIslandHook.statusBarState != 1 || isInMusicKeyguardMode()) return
+        val algo = p.thisObject
+        val deltaY = p.args[0] as? Float ?: return
+        val velocityY = p.args[1] as? Int ?: return
+        if (deltaY <= 0f) return
+
+        val expandedCtrls = synchronized(controllers) {
+            controllers.values.filter { it.isExpandedOnNormalLockscreen() }
+        }
+        if (expandedCtrls.isEmpty()) return
+
+        try {
+            val distThresh = XposedHelpers.getFloatField(algo, "mKeyguardNtfChangeStateSlideDistanceThreshold")
+            val velThresh = XposedHelpers.getFloatField(algo, "mKeyguardNtfChangeStateVelocityThreshold")
+            val metThreshold = Math.abs(deltaY) > distThresh || Math.abs(velocityY.toFloat()) > velThresh
+            if (!metThreshold) return
+
+            val stateObj = XposedHelpers.getObjectField(algo, "mHwAlgorithmState") ?: return
+            val ntfState = XposedHelpers.getIntField(stateObj, "mKeyguardNtfState")
+
+            val willFoldToNumber = when (ntfState) {
+                3 -> true // 堆叠态下滑 -> 原厂折叠为数量(2)
+                1 -> {
+                    val amb = XposedHelpers.getObjectField(algo, "mAmbientState")
+                    val scrollY = if (amb != null) XposedHelpers.getIntField(amb, "mScrollY") else 0
+                    val childCount = XposedHelpers.getIntField(algo, "mKeyguardListStyleChildCount")
+                    scrollY <= 0 && childCount <= 1
+                }
+                else -> false
+            }
+            if (!willFoldToNumber) return
+
+            XposedHelpers.setBooleanField(algo, "mNotifyTouchUp", true)
+            LockIslandHook.diag("fold: intercepted swipe-down (state=$ntfState dy=$deltaY vy=$velocityY) -> collapse to island")
+            expandedCtrls.forEach { it.onNativeSwipeDownFoldToIsland() }
+            p.result = true
+        } catch (t: Throwable) {
+            LockIslandHook.diag("onKeyguardStackDragReleaseTouch hook err: ${t.message}")
+        }
+    }
+
+    fun onUpdateKeyguardNtfState(p: XC_MethodHook.MethodHookParam) {
+        if (internalNtfStateUpdate) return
+        if (!globalCfg.enabled || !globalCfg.hideOriginal) return
+        if (LockIslandHook.statusBarState != 1 || isInMusicKeyguardMode()) return
+        val newState = p.args[0] as? Int ?: return
+        val reason = p.args[1] as? String ?: return
+        if (newState != 2) return
+
+        val expandedCtrls = synchronized(controllers) {
+            controllers.values.filter { it.isExpandedOnNormalLockscreen() }
+        }
+        if (expandedCtrls.isEmpty()) return
+
+        if (reason == "slide down list or stack") {
+            LockIslandHook.diag("fold: intercepted updateKeyguardNtfState(2, '$reason') -> collapse to island")
+            expandedCtrls.forEach { it.onNativeSwipeDownFoldToIsland() }
+            p.result = null
+        } else if (reason == "click Blank to be closed") {
+            // 用户要求移除点击空白处收起（避免误触），拦截原厂空白点击折叠为数量
+            LockIslandHook.diag("fold: blocked native blank-tap collapse ('$reason')")
+            p.result = null
+        }
+    }
+
+    private fun isAreaCounterDreaming(counter: Any?): Boolean {
+        if (counter == null) return false
+        return try {
+            XposedHelpers.getBooleanField(counter, "mIsDreaming")
+        } catch (_: Throwable) { false }
+    }
+
+    private fun readLiveEmptyTop(counter: Any?): Int {
+        if (counter == null) return -1
+        return try {
+            val areas = XposedHelpers.callMethod(counter, "getNotificationArea") as? IntArray
+            areas?.getOrNull(1) ?: -1
+        } catch (_: Throwable) { -1 }
+    }
+
+    private fun resolveNoFingerBottomPx(counter: Any, styleType: Int = 0): Int {
+        val res = try {
+            XposedHelpers.getObjectField(counter, "mResources") as? Resources
+        } catch (_: Throwable) { null } ?: return -1
+        val resName = if (styleType == 103) "upper_style_no_finger_big_bottom" else "upper_style_no_finger_bottom"
+        val id = res.getIdentifier(resName, "dimen", "com.android.systemui")
+        return if (id != 0) res.getDimensionPixelSize(id) else (108f * res.displayMetrics.density).toInt()
+    }
+
+    fun onCountUpperTypeBottom(p: XC_MethodHook.MethodHookParam) {
+        areaCounterRef = WeakReference(p.thisObject)
+        val cfg = globalCfg
+        if (!cfg.enabled || !cfg.disableFingerprintAvoidance) return
+        try {
+            val styleType = p.args.getOrNull(1) as? Int ?: 0
+            val bottom = resolveNoFingerBottomPx(p.thisObject, styleType)
+            if (bottom > 0) p.result = bottom
+        } catch (_: Throwable) {}
+    }
+
+    fun onSetArea(p: XC_MethodHook.MethodHookParam) {
+        areaCounterRef = WeakReference(p.thisObject)
+        val cfg = globalCfg
+        if (!cfg.enabled || !cfg.disableFingerprintAvoidance) return
+        if (isAreaCounterDreaming(p.thisObject)) return
+        try {
+            val top = p.args[0] as? Int ?: return
+            val bottom = p.args[1] as? Int ?: return
+            val res = XposedHelpers.getObjectField(p.thisObject, "mResources") as? Resources ?: return
+            val screenH = res.displayMetrics.heightPixels
+            val styleType = try { XposedHelpers.getIntField(p.thisObject, "mStyleType") } catch (_: Throwable) { 0 }
+            val noFingerBottom = resolveNoFingerBottomPx(p.thisObject, styleType)
+            if (screenH <= 0 || noFingerBottom <= 0) return
+            val targetBottom = screenH - noFingerBottom
+            if (bottom in (top + 1) until targetBottom) {
+                p.args[1] = targetBottom
+                val sig = "setArea:$top,$bottom->$targetBottom"
+                if (sig != lastLoggedFpArea) {
+                    lastLoggedFpArea = sig
+                    LockIslandHook.diag("fpAvoid: $sig (screenH=$screenH noFpMargin=$noFingerBottom)")
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /** 解除锁屏实际渲染时 ClockViewParent.getPositionY() 的指纹高度夹紧，保留用户在编辑器里拖放的原始 Y 位置 */
+    fun onClockGetPositionY(p: XC_MethodHook.MethodHookParam) {
+        val cfg = globalCfg
+        if (!cfg.enabled || !cfg.disableFingerprintAvoidance) return
+        try {
+            val self = p.thisObject
+            val curDefault = XposedHelpers.getBooleanField(self, "mCurDefaultClock")
+            val padTop = XposedHelpers.getIntField(self, "mPaddingTop")
+            if (curDefault && padTop != 0) return // 默认时钟无指纹夹紧，交原逻辑
+
+            var posY = XposedHelpers.getIntField(self, "mPositionY")
+            if (posY == 0) {
+                val factory = XposedHelpers.getObjectField(self, "mFactory")
+                if (factory != null) {
+                    posY = XposedHelpers.callMethod(factory, "getPositionY") as? Int ?: 0
+                    XposedHelpers.setIntField(self, "mPositionY", posY)
+                }
+            }
+            p.result = posY
+        } catch (_: Throwable) {}
+    }
+
+    fun triggerAreaRefreshForFingerprintToggle() {
+        val counter = areaCounterRef?.get() ?: return
+        if (isAreaCounterDreaming(counter)) return
+        try {
+            XposedHelpers.callMethod(counter, "refreshArea", false, false)
+            val areas = XposedHelpers.callMethod(counter, "getNotificationArea") as? IntArray
+            LockIslandHook.diag(
+                "fpAvoid: refreshArea done -> disableFpAvoid=${globalCfg.disableFingerprintAvoidance} areas=${areas?.contentToString()}"
+            )
+        } catch (t: Throwable) {
+            LockIslandHook.diag("fpAvoid refresh failed: ${t.message}")
+        }
+    }
+
+    private fun anyControllerSuppressingClock(): Boolean {
+        val list = synchronized(controllers) { controllers.values.toList() }
+        return list.any { it.isSuppressingClockAvoidance() }
+    }
+
+    fun shouldSuppressClockScaleNow(): Boolean {
+        val counter = areaCounterRef?.get()
+        if (isAreaCounterDreaming(counter)) return false
+        return anyControllerSuppressingClock()
+    }
+
+    fun onUpdateTopPosition(p: XC_MethodHook.MethodHookParam) {
+        areaCounterRef = WeakReference(p.thisObject)
+        if (internalTopPush) return
+        val incomingTop = p.args[0] as? Int ?: return
+        val emptyTop = readLiveEmptyTop(p.thisObject)
+        lastRealTop = incomingTop
+        if (emptyTop > 0 && anyControllerSuppressingClock() && incomingTop < emptyTop) {
+            p.args[0] = emptyTop
+        }
+    }
+
+    fun onGetNtfTopPosition(p: XC_MethodHook.MethodHookParam) {
+        val returned = p.result as? Int ?: return
+        if (!anyControllerSuppressingClock()) return
+        val counter = try {
+            XposedHelpers.getObjectField(p.thisObject, "mNotificationAreaCounter")
+        } catch (_: Throwable) { null } ?: areaCounterRef?.get() ?: return
+        areaCounterRef = WeakReference(counter)
+        val emptyTop = readLiveEmptyTop(counter)
+        if (emptyTop > 0 && returned < emptyTop) {
+            p.result = emptyTop
+        }
+    }
+
+    fun onKgInfoTopPositionChanged(p: XC_MethodHook.MethodHookParam) {
+        val counter = areaCounterRef?.get() ?: return
+        if (isAreaCounterDreaming(counter)) return
+        if (!anyControllerSuppressingClock()) return
+        val incomingTop = p.args[0] as? Int ?: return
+        val emptyTop = readLiveEmptyTop(counter)
+        if (emptyTop > 0 && incomingTop < emptyTop) {
+            p.args[0] = emptyTop
+        }
+    }
+
+    fun pushClockTop(suppressAvoidance: Boolean, animate: Boolean = true) {
+        val counter = areaCounterRef?.get() ?: return
+        if (isAreaCounterDreaming(counter)) return
+        val emptyTop = readLiveEmptyTop(counter)
+        val target = if (suppressAvoidance) {
+            if (emptyTop > 0) emptyTop else return
+        } else {
+            if (lastRealTop > 0) lastRealTop else return
+        }
+        try {
+            internalTopPush = true
+            XposedHelpers.callMethod(counter, "updateTopPosition", target, animate, 0L)
+        } catch (t: Throwable) {
+            LockIslandHook.diag("pushClockTop failed: ${t.message}")
+        } finally {
+            internalTopPush = false
+        }
+    }
+
+    fun onMusicKeyguardModeChanging(modeName: String) {
+        val entering = modeName != "NORMAL"
+        musicKeyguardActive = entering
+        LockIslandHook.diag("mk: changeMode -> $modeName (entering=$entering)")
+        val list = synchronized(controllers) { controllers.values.toList() }
+        if (entering) {
+            list.forEach { it.onEnteringMusicKeyguard() }
+        } else {
+            list.forEach { it.onExitingMusicKeyguardImmediate() }
+        }
+    }
+
+    fun onMusicKeyguardModeChanged(modeName: String) {
+        val entering = modeName != "NORMAL"
+        musicKeyguardActive = entering
+        if (!entering) {
+            val list = synchronized(controllers) { controllers.values.toList() }
+            list.forEach { it.onExitedMusicKeyguard() }
+        }
+    }
+
+    fun onMediaPanelBound(panel: Any, mediaData: Any?) {
+        mediaPanelRef = WeakReference(panel)
+        if (mediaData != null) mediaDataRef = WeakReference(mediaData)
+        val list = synchronized(controllers) { controllers.values.toList() }
+        list.forEach { it.invalidateSignature() }
+    }
+
+    fun getNativeAlbumDrawable(): Drawable? {
+        val panel = mediaPanelRef?.get() ?: return null
+        return try {
+            val holder = XposedHelpers.callMethod(panel, "getMediaViewHolder") ?: return null
+            val album = XposedHelpers.getObjectField(holder, "albumView") as? ImageView ?: return null
+            album.drawable?.constantState?.newDrawable()?.mutate() ?: album.drawable
+        } catch (_: Throwable) { null }
+    }
+
+    fun getNativePlayPauseDrawable(): Drawable? {
+        val panel = mediaPanelRef?.get() ?: return null
+        return try {
+            val holder = XposedHelpers.callMethod(panel, "getMediaViewHolder") ?: return null
+            val candidates = listOf("action0", "action1", "action2", "action3", "action4").mapNotNull { name ->
+                try { XposedHelpers.getObjectField(holder, name) as? ImageButton } catch (_: Throwable) { null }
+            }
+            val matched = candidates.firstOrNull { btn ->
+                btn.visibility == View.VISIBLE && btn.drawable != null &&
+                    btn.contentDescription?.toString()?.let { d ->
+                        d.contains("播放") || d.contains("暂停") ||
+                            d.contains("play", true) || d.contains("pause", true)
+                    } == true
+            }
+            matched?.drawable?.constantState?.newDrawable()?.mutate()
+        } catch (_: Throwable) { null }
+    }
+
+    fun isInMusicKeyguardMode(): Boolean {
+        if (musicKeyguardHooked) return musicKeyguardActive
+        val cl = LockIslandHook.systemUiClassLoader ?: return false
+        return try {
+            val cls = XposedHelpers.findClass(LockIslandHook.MUSIC_KEYGUARD_CLASS, cl)
+            val inst = XposedHelpers.callStaticMethod(cls, "getInstance") ?: return false
+            XposedHelpers.callMethod(inst, "isInMusicKeyguardMode") as? Boolean ?: false
+        } catch (_: Throwable) { false }
+    }
+
+    fun exitNativeMusicKeyguard(): Boolean {
+        val cl = LockIslandHook.systemUiClassLoader ?: return false
+        return try {
+            val mkCls = XposedHelpers.findClass(LockIslandHook.MUSIC_KEYGUARD_CLASS, cl)
+            val mkInst = XposedHelpers.callStaticMethod(mkCls, "getInstance") ?: return false
+            XposedHelpers.callMethod(mkInst, "forceExitMusicKeyguard")
+            LockIslandHook.diag("mk: forceExitMusicKeyguard invoked from island tap")
+            true
+        } catch (t: Throwable) {
+            LockIslandHook.diag("forceExitMusicKeyguard failed: ${t.message}")
+            false
+        }
+    }
+
+    fun enterNativeMusicKeyguard(): Boolean {
+        val panel = mediaPanelRef?.get()
+        val data = mediaDataRef?.get()
+        if (panel != null) {
+            try {
+                val finalData = data ?: try {
+                    val cl = LockIslandHook.systemUiClassLoader
+                    val mkCls = XposedHelpers.findClass(LockIslandHook.MUSIC_KEYGUARD_CLASS, cl)
+                    val mkInst = XposedHelpers.callStaticMethod(mkCls, "getInstance")
+                    XposedHelpers.callMethod(mkInst, "getMediaData")
+                } catch (_: Throwable) { null }
+                XposedHelpers.callMethod(panel, "enterMusicKeyGuard", finalData, true)
+                LockIslandHook.diag("tap: albumCover -> enterMusicKeyGuard invoked")
+                return true
+            } catch (t: Throwable) {
+                LockIslandHook.diag("enterMusicKeyGuard failed: ${t.message}")
+            }
+        }
+        return false
+    }
+
     fun onStateEntering(state: Int) {
         val list = synchronized(controllers) { controllers.values.toList() }
-        list.forEach { it.preHide(state) }
+        list.forEach { it.onStateEntering(state) }
     }
+
     fun onStateChanged() {
         val list = synchronized(controllers) { controllers.values.toList() }
         list.forEach { it.applyGate() }
     }
+
+    fun dispatchTouchIfHit(host: View, ev: MotionEvent): Boolean {
+        val list = synchronized(controllers) { controllers.values.toList() }
+        for (c in list) {
+            if (c.dispatchTouchIfHit(host, ev)) return true
+        }
+        return false
+    }
+
     fun attach(stack: ViewGroup) {
         synchronized(controllers) {
             if (controllers.containsKey(stack)) return
@@ -126,59 +1410,888 @@ private object Island {
     private class Controller(private val stack: ViewGroup) {
         private val ctx: Context = stack.context
         private val handler = Handler(Looper.getMainLooper())
+        private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
+        private val easeOut = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+        private val easeInOut = PathInterpolator(0.4f, 0f, 0.2f, 1f)
+        private val jellyBounce = OvershootInterpolator(1.35f)
+
         private var root: FrameLayout? = null
+        private var capsuleHost: FrameLayout? = null
+        private var backCapsule: LiquidGlassCapsuleView? = null
+        private var capsule: LiquidGlassCapsuleView? = null
+        private var capsuleContent: LinearLayout? = null
+        private var artWrap: FrameLayout? = null
+        private var capsuleArt: ImageView? = null
+        private var artRing: View? = null
         private var capsuleTitle: TextView? = null
         private var capsuleSub: TextView? = null
+        private var liveDot: View? = null
         private var badge: TextView? = null
-        private var playBtn: TextView? = null
-        private var expandedBox: LinearLayout? = null
-        private var expandedScroll: ScrollView? = null
+        private var playBtn: ImageView? = null
+        private var pageDots: LinearLayout? = null
+        private val playPauseVector = PlayPauseDrawable(true)
+        private var mountedInBottomTools = false
+
         private var expanded = false
-        private var weHidStack = false // 只恢复自己藏过的，绝不无条件设 VISIBLE 盖系统判定
+        private var weHidStack = false
+        @Volatile private var shouldHideStack = false
+        @Volatile private var animatingCollapse = false
+        @Volatile private var animatingCapsule = false
+        @Volatile private var animatingDeckSwitch = false
+        @Volatile private var expandAfterMusicKeyguardExit = false
         @Volatile private var cachedCfg = Config.Cfg()
-        private var expandField: java.lang.reflect.Field? = null
-        private var expandFieldSearched = false
+        private var lastDisableFpAvoid: Boolean? = null
+        private var lastClockSuppressed = false
+        private var overlaySiblings: List<View>? = null
+        private var leftShortcut: View? = null
+        private var rightShortcut: View? = null
+        private var shortcutSynced = false
         private var probed = false
         private var lastSignature = ""
-        private var media: MediaController? = null
+        private var lastDiagState = ""
+
+        // 多通知优先级队列与左右滑动切换状态
+        private var cards: List<IslandCard> = emptyList()
+        private var activeCardIndex = 0
+        private var pinnedCardId: String? = null
+        private var activeMediaCtrl: MediaController? = null
+        private var showingMusic = false
+
+        // 触摸、按压光晕、左右果冻切卡与上拉展开手势状态
+        private var islandOwnsTouch = false
+        private var capsuleDownX = 0f
+        private var capsuleDownY = 0f
+        private var swipingCard = false
+        private var pullingExpand = false
+        private var swipeDetentFired = false
+        private var pullDetentFired = false
+        private val tmpLoc = IntArray(2)
 
         private fun dp(v: Int): Int = (v * ctx.resources.displayMetrics.density).toInt()
+        private fun dpf(v: Float): Float = v * ctx.resources.displayMetrics.density
 
-        private fun glass(radius: Int, alpha: Int = 90): GradientDrawable =
-            GradientDrawable().apply {
-                cornerRadius = dp(radius).toFloat()
-                setColor(Color.argb(alpha, 30, 30, 34))
-                setStroke(dp(1), Color.argb(70, 255, 255, 255))
+        private val backRestScale = 0.92f
+        private val backRestAlpha = 0.68f
+        private fun backRestTy(): Float = dpf(5f)
+
+        fun isSuppressingClockAvoidance(): Boolean =
+            shouldHideStack && !expanded && cachedCfg.enabled && cachedCfg.hideOriginal && isNormalKeyguardLocked()
+
+        fun isShadeOverlayOpenPublic(): Boolean = isShadeOverlayOpen()
+
+        fun isExpandedOnNormalLockscreen(): Boolean =
+            expanded && cachedCfg.enabled && cachedCfg.hideOriginal && isNormalKeyguardLocked()
+
+        fun onNativeSwipeDownFoldToIsland() {
+            runOnMainSyncOrPost {
+                if (!expanded || !isNormalKeyguardLocked()) return@runOnMainSyncOrPost
+                haptic(HapticFeedbackConstants.CLOCK_TICK)
+                animateCollapseToIsland(resetAlgoProgressAfter = true)
             }
+        }
 
-        private fun label(text: String, size: Float, bold: Boolean = false): TextView =
-            TextView(ctx).apply {
-                this.text = text; textSize = size; setTextColor(Color.WHITE)
-                if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
-                maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
-            }
+        fun invalidateSignature() {
+            lastSignature = ""
+        }
 
-        fun preHide(state: Int) {
+        private fun haptic(constant: Int) {
             try {
-                if (state == 1 && cachedCfg.enabled && cachedCfg.hideOriginal && !expanded &&
-                    stack.visibility == View.VISIBLE) {
-                    stack.visibility = View.INVISIBLE; weHidStack = true
+                (capsule ?: root)?.performHapticFeedback(
+                    constant,
+                    HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+                )
+            } catch (_: Throwable) {}
+        }
+
+        /** 从专辑封面/通知图标提取主色调用于左侧专属光晕（采样 16x16 低开销，优先高饱和度色） */
+        private fun sampleVibrantColor(drawable: Drawable?, bitmap: Bitmap? = null): Int {
+            val fallback = Color.rgb(176, 218, 255)
+            val bmp: Bitmap = try {
+                if (bitmap != null && !bitmap.isRecycled) {
+                    Bitmap.createScaledBitmap(bitmap, 16, 16, true)
+                } else if (drawable != null) {
+                    val b = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+                    val c = Canvas(b)
+                    val old = drawable.copyBounds()
+                    drawable.setBounds(0, 0, 16, 16)
+                    drawable.draw(c)
+                    drawable.bounds = old
+                    b
+                } else return fallback
+            } catch (_: Throwable) { return fallback }
+
+            return try {
+                var rSum = 0f; var gSum = 0f; var bSum = 0f; var wSum = 0f
+                val hsv = FloatArray(3)
+                for (y in 0 until bmp.height) {
+                    for (x in 0 until bmp.width) {
+                        val px = bmp.getPixel(x, y)
+                        val a = Color.alpha(px)
+                        if (a < 100) continue
+                        Color.colorToHSV(px, hsv)
+                        // 过滤纯黑白灰，优先高饱和亮色
+                        if (hsv[2] < 0.14f) continue
+                        val weight = (0.15f + hsv[1] * hsv[1] * 2.5f) * (0.4f + hsv[2] * 0.6f)
+                        rSum += Color.red(px) * weight
+                        gSum += Color.green(px) * weight
+                        bSum += Color.blue(px) * weight
+                        wSum += weight
+                    }
                 }
-            } catch (t: Throwable) {}
+                if (wSum <= 0.01f) fallback else {
+                    val avg = Color.rgb(
+                        (rSum / wSum).toInt().coerceIn(0, 255),
+                        (gSum / wSum).toInt().coerceIn(0, 255),
+                        (bSum / wSum).toInt().coerceIn(0, 255),
+                    )
+                    // 适度提亮保鲜，保证在液态玻璃下呈现柔和霓虹质感
+                    Color.colorToHSV(avg, hsv)
+                    hsv[1] = hsv[1].coerceAtLeast(0.35f).coerceAtMost(0.88f)
+                    hsv[2] = hsv[2].coerceAtLeast(0.72f).coerceAtMost(0.96f)
+                    Color.HSVToColor(hsv)
+                }
+            } catch (_: Throwable) {
+                fallback
+            } finally {
+                try { if (bmp !== bitmap) bmp.recycle() } catch (_: Throwable) {}
+            }
+        }
+
+        private fun label(text: String, size: Float, medium: Boolean = false): TextView =
+            TextView(ctx).apply {
+                this.text = text
+                textSize = size
+                includeFontPadding = false
+                setTextColor(Color.argb(248, 255, 255, 255))
+                typeface = if (medium) Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                else Typeface.create("sans-serif", Typeface.NORMAL)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+        private fun runOnMainSyncOrPost(block: () -> Unit) {
+            if (Looper.myLooper() == Looper.getMainLooper()) block()
+            else handler.post(block)
+        }
+
+        private fun resetStackAnimProps() {
+            stack.animate().cancel()
+            stack.alpha = 1f
+            stack.translationY = 0f
+            stack.scaleX = 1f
+            stack.scaleY = 1f
+        }
+
+        private fun resetDeckRestState() {
+            animatingDeckSwitch = false
+            capsule?.let { cap ->
+                cap.animate().cancel()
+                cap.translationX = 0f
+                cap.translationY = 0f
+                cap.rotation = 0f
+                cap.scaleX = 1f
+                cap.scaleY = 1f
+                cap.alpha = 1f
+                cap.setPullHighlight(0f)
+                cap.onPressEnd()
+            }
+            backCapsule?.let { back ->
+                back.animate().cancel()
+                back.translationX = 0f
+                back.translationY = backRestTy()
+                back.scaleX = backRestScale
+                back.scaleY = backRestScale
+                back.alpha = backRestAlpha
+            }
+        }
+
+        private fun resetCapsuleAnimProps() {
+            val host = capsuleHost ?: return
+            host.animate().cancel()
+            host.alpha = 1f
+            host.translationY = 0f
+            host.scaleX = 1f
+            host.scaleY = 1f
+            resetDeckRestState()
+        }
+
+        private fun isPointInView(v: View?, rawX: Float, rawY: Float, slopPx: Int = 0): Boolean {
+            if (v == null || v.visibility != View.VISIBLE || v.alpha < 0.05f || v.width <= 0 || v.height <= 0) {
+                return false
+            }
+            v.getLocationOnScreen(tmpLoc)
+            val l = tmpLoc[0] - slopPx
+            val t = tmpLoc[1] - slopPx
+            val r = tmpLoc[0] + v.width + slopPx
+            val b = tmpLoc[1] + v.height + slopPx
+            return rawX >= l && rawX <= r && rawY >= t && rawY <= b
+        }
+
+        private fun isEffectivelyVisible(v: View?): Boolean {
+            var cur = v
+            var a = 1f
+            while (cur != null) {
+                if (cur.visibility != View.VISIBLE) return false
+                a *= cur.alpha
+                if (a < 0.1f) return false
+                cur = cur.parent as? View
+            }
+            return true
+        }
+
+        /** 左右拖拽：主胶囊液态果冻拉伸/挤压/微倾 + 背板胶囊实时上浮放大顶替上位（单卡亦有橡皮筋形变） */
+        private fun applyHorizontalJellyDrag(dx: Float) {
+            val cap = capsule ?: return
+            val back = backCapsule
+            val multi = cards.size > 1
+            val maxDrag = dpf(110f)
+            val progress = (Math.abs(dx) / maxDrag).coerceIn(0f, 1f)
+
+            cap.animate().cancel()
+            if (multi) {
+                cap.translationX = (dx * 0.68f).coerceIn(-dpf(86f), dpf(86f))
+                cap.rotation = ((dx / dpf(180f)) * 3.5f).coerceIn(-4f, 4f)
+                // 果冻形变：沿拖动方向微微拉长、垂直微压扁
+                cap.scaleX = 1f + 0.048f * progress
+                cap.scaleY = 1f - 0.058f * progress
+                cap.alpha = (1f - 0.28f * progress).coerceIn(0.68f, 1f)
+
+                if (back != null && back.visibility == View.VISIBLE) {
+                    back.animate().cancel()
+                    val bScale = backRestScale + (1f - backRestScale) * progress
+                    back.scaleX = bScale
+                    back.scaleY = bScale
+                    back.translationY = backRestTy() * (1f - progress)
+                    back.alpha = backRestAlpha + (1f - backRestAlpha) * progress
+                }
+                val crossed = Math.abs(dx) >= dp(28)
+                if (crossed && !swipeDetentFired) {
+                    swipeDetentFired = true
+                    haptic(HapticFeedbackConstants.CLOCK_TICK)
+                } else if (!crossed && swipeDetentFired) {
+                    swipeDetentFired = false
+                }
+            } else {
+                // 单卡横向橡皮筋微形变，松手 Q 弹归位
+                cap.translationX = (dx * 0.22f).coerceIn(-dpf(22f), dpf(22f))
+                cap.scaleX = 1f + 0.035f * progress
+                cap.scaleY = 1f - 0.035f * progress
+            }
+        }
+
+        /** 向上轻拉胶囊：液态水滴拉伸抬升形变，达到临界轻震提示，松手即展开原厂系统通知栈 */
+        private fun applyVerticalPullExpand(dy: Float) {
+            val cap = capsule ?: return
+            val back = backCapsule
+            val upward = (-dy).coerceAtLeast(0f)
+            val p = (upward / dpf(88f)).coerceIn(0f, 1f)
+
+            cap.animate().cancel()
+            cap.translationY = -dpf(24f) * p
+            cap.scaleX = 1f + 0.075f * p
+            cap.scaleY = 1f + 0.14f * p
+            cap.setPullHighlight(p)
+
+            if (back != null && back.visibility == View.VISIBLE) {
+                back.animate().cancel()
+                back.translationY = backRestTy() * (1f - p * 0.8f) - dpf(10f) * p
+                back.alpha = (backRestAlpha * (1f - 0.55f * p)).coerceIn(0.2f, 1f)
+            }
+
+            val crossed = upward >= dp(32)
+            if (crossed && !pullDetentFired) {
+                pullDetentFired = true
+                haptic(HapticFeedbackConstants.CLOCK_TICK)
+            } else if (!crossed && pullDetentFired) {
+                pullDetentFired = false
+            }
+        }
+
+        /** 未达阈值：果冻 Q 弹归位（带轻微 Overshoot） */
+        private fun springDeckBackToRest() {
+            capsule?.let { cap ->
+                cap.setPullHighlight(0f)
+                cap.animate()
+                    .translationX(0f)
+                    .translationY(0f)
+                    .rotation(0f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .alpha(1f)
+                    .setDuration(230L)
+                    .setInterpolator(jellyBounce)
+                    .start()
+            }
+            backCapsule?.animate()
+                ?.translationY(backRestTy())
+                ?.scaleX(backRestScale)
+                ?.scaleY(backRestScale)
+                ?.alpha(backRestAlpha)
+                ?.setDuration(210L)
+                ?.setInterpolator(easeOut)
+                ?.start()
+        }
+
+        /** 越过阈值：主胶囊滑离淡出 + 背板无缝升至前景接管 + 底层新背板柔和弹出补位 */
+        private fun commitDeckCardSwitch(delta: Int) {
+            if (cards.size <= 1) {
+                springDeckBackToRest()
+                return
+            }
+            val cap = capsule ?: return
+            val back = backCapsule ?: return
+            animatingDeckSwitch = true
+            val exitX = if (delta > 0) -dpf(80f) else dpf(80f)
+            val exitRot = if (delta > 0) -4.2f else 4.2f
+
+            back.animate().cancel()
+            back.animate()
+                .translationY(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(1f)
+                .setDuration(125L)
+                .setInterpolator(easeInOut)
+                .start()
+
+            cap.animate().cancel()
+            cap.animate()
+                .translationX(exitX)
+                .rotation(exitRot)
+                .scaleX(0.92f)
+                .scaleY(0.88f)
+                .alpha(0f)
+                .setDuration(125L)
+                .setInterpolator(easeInOut)
+                .withEndAction {
+                    val nextIdx = (activeCardIndex + delta + cards.size) % cards.size
+                    activeCardIndex = nextIdx
+                    pinnedCardId = cards[nextIdx].id
+                    LockIslandHook.diag(
+                        "swipe: deck flip -> $nextIdx/${cards.size} tier=${cards[nextIdx].tier} pkg=${cards[nextIdx].pkg}"
+                    )
+                    lastSignature = ""
+                    renderCurrentCard()
+
+                    // 新主卡无缝承接刚升到前景的背板，带极轻果冻弹性落位
+                    cap.translationX = 0f
+                    cap.rotation = 0f
+                    cap.translationY = dpf(1.5f)
+                    cap.scaleX = 0.985f
+                    cap.scaleY = 0.985f
+                    cap.alpha = 1f
+                    cap.setPullHighlight(0f)
+                    cap.animate()
+                        .translationY(0f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(170L)
+                        .setInterpolator(jellyBounce)
+                        .withEndAction { animatingDeckSwitch = false }
+                        .start()
+
+                    // 新一张背板从更深层柔和浮出到待命位
+                    if (cards.size > 1) {
+                        back.visibility = View.VISIBLE
+                        back.translationY = dpf(10f)
+                        back.scaleX = 0.85f
+                        back.scaleY = 0.85f
+                        back.alpha = 0f
+                        back.animate()
+                            .translationY(backRestTy())
+                            .scaleX(backRestScale)
+                            .scaleY(backRestScale)
+                            .alpha(backRestAlpha)
+                            .setDuration(200L)
+                            .setInterpolator(easeOut)
+                            .start()
+                    }
+                }
+                .start()
+        }
+
+        private fun dispatchCancelToRoot(r: FrameLayout, ev: MotionEvent) {
+            val cancelEv = MotionEvent.obtain(ev)
+            try {
+                cancelEv.action = MotionEvent.ACTION_CANCEL
+                r.getLocationOnScreen(tmpLoc)
+                cancelEv.setLocation(ev.rawX - tmpLoc[0], ev.rawY - tmpLoc[1])
+                r.dispatchTouchEvent(cancelEv)
+            } finally {
+                cancelEv.recycle()
+            }
+        }
+
+        fun dispatchTouchIfHit(host: View, ev: MotionEvent): Boolean {
+            val r = root ?: return false
+            if (!r.isAttachedToWindow) {
+                islandOwnsTouch = false
+                swipingCard = false
+                pullingExpand = false
+                return false
+            }
+            var p: View? = r
+            var belongs = false
+            while (p != null) {
+                if (p === host) { belongs = true; break }
+                p = p.parent as? View
+            }
+            if (!belongs) return false
+
+            val action = ev.actionMasked
+
+            if (expanded) {
+                // 展开态不再响应点击空白处收起（避免误触），仅由锁屏通知下滑手势触发收起回锁屏岛
+                islandOwnsTouch = false
+                swipingCard = false
+                pullingExpand = false
+                return false
+            }
+
+            if (!isEffectivelyVisible(capsule)) {
+                islandOwnsTouch = false
+                swipingCard = false
+                pullingExpand = false
+                return false
+            }
+
+            val cap = capsule ?: return false
+
+            if (action == MotionEvent.ACTION_DOWN) {
+                islandOwnsTouch = !animatingDeckSwitch && isPointInView(cap, ev.rawX, ev.rawY, dp(6))
+                swipingCard = false
+                pullingExpand = false
+                swipeDetentFired = false
+                pullDetentFired = false
+                if (islandOwnsTouch) {
+                    capsuleDownX = ev.rawX
+                    capsuleDownY = ev.rawY
+                    // 触发按压微缩 + 触点液态玻璃柔光（落在图标/封面区则绽放取色氛围光）
+                    cap.getLocationOnScreen(tmpLoc)
+                    val localX = ev.rawX - tmpLoc[0]
+                    val localY = ev.rawY - tmpLoc[1]
+                    val onIcon = isPointInView(artWrap, ev.rawX, ev.rawY, dp(6))
+                    cap.onPressDown(localX, localY, onIcon)
+                    cap.animate().cancel()
+                    cap.animate()
+                        .scaleX(0.96f)
+                        .scaleY(0.96f)
+                        .setDuration(110L)
+                        .setInterpolator(easeOut)
+                        .start()
+                }
+            }
+            if (!islandOwnsTouch) return false
+
+            if (action == MotionEvent.ACTION_MOVE) {
+                cap.getLocationOnScreen(tmpLoc)
+                cap.onPressMove(ev.rawX - tmpLoc[0], ev.rawY - tmpLoc[1])
+
+                val dx = ev.rawX - capsuleDownX
+                val dy = ev.rawY - capsuleDownY
+                if (!swipingCard && !pullingExpand) {
+                    if (Math.abs(dx) > touchSlop && Math.abs(dx) > Math.abs(dy) * 1.15f) {
+                        swipingCard = true
+                        dispatchCancelToRoot(r, ev)
+                    } else if (dy < -touchSlop && Math.abs(dy) > Math.abs(dx) * 1.15f) {
+                        pullingExpand = true
+                        dispatchCancelToRoot(r, ev)
+                    }
+                }
+                if (swipingCard) {
+                    applyHorizontalJellyDrag(dx)
+                    return true
+                }
+                if (pullingExpand) {
+                    applyVerticalPullExpand(dy)
+                    return true
+                }
+            }
+
+            if ((swipingCard || pullingExpand) && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
+                val dx = ev.rawX - capsuleDownX
+                val dy = ev.rawY - capsuleDownY
+                val wasSwiping = swipingCard
+                val wasPulling = pullingExpand
+                swipingCard = false
+                pullingExpand = false
+                islandOwnsTouch = false
+                cap.onPressEnd()
+
+                if (wasSwiping) {
+                    if (action == MotionEvent.ACTION_UP && cards.size > 1 && Math.abs(dx) >= dp(28)) {
+                        if (!swipeDetentFired) haptic(HapticFeedbackConstants.CLOCK_TICK)
+                        commitDeckCardSwitch(if (dx < 0) 1 else -1)
+                    } else {
+                        springDeckBackToRest()
+                    }
+                } else if (wasPulling) {
+                    if (action == MotionEvent.ACTION_UP && -dy >= dp(32)) {
+                        haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+                        LockIslandHook.diag("pull: capsule pulled up -> expand native notifications")
+                        animateExpandToNative()
+                    } else {
+                        springDeckBackToRest()
+                    }
+                }
+                return true
+            }
+
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                cap.onPressEnd()
+                cap.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(180L)
+                    .setInterpolator(jellyBounce)
+                    .start()
+            }
+
+            val copy = MotionEvent.obtain(ev)
+            try {
+                r.getLocationOnScreen(tmpLoc)
+                copy.setLocation(ev.rawX - tmpLoc[0], ev.rawY - tmpLoc[1])
+                r.dispatchTouchEvent(copy)
+            } finally {
+                copy.recycle()
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    islandOwnsTouch = false
+                    swipingCard = false
+                    pullingExpand = false
+                }
+            }
+            return true
+        }
+
+        private fun animateExpandToNative() {
+            val fromMusicKeyguard = Island.isInMusicKeyguardMode()
+            expanded = true
+            shouldHideStack = false
+            animatingCollapse = false
+            val r = root
+            val host = capsuleHost
+            if (host != null && r != null && r.visibility == View.VISIBLE) {
+                animatingCapsule = true
+                host.animate().cancel()
+                host.animate()
+                    .alpha(0f)
+                    .scaleX(1.14f)
+                    .scaleY(0.88f)
+                    .translationY(-dpf(22f))
+                    .setDuration(170L)
+                    .setInterpolator(easeInOut)
+                    .withEndAction {
+                        animatingCapsule = false
+                        if (expanded) {
+                            host.visibility = View.GONE
+                            r.visibility = View.GONE
+                        }
+                        resetCapsuleAnimProps()
+                    }
+                    .start()
+            } else {
+                r?.visibility = View.GONE
+                host?.visibility = View.GONE
+            }
+
+            if (fromMusicKeyguard) {
+                // 在音乐锁屏中点击底部胶囊：直接退出音乐锁屏并保持展开原生通知列表
+                expandAfterMusicKeyguardExit = true
+                weHidStack = false
+                stack.visibility = View.VISIBLE
+                resetStackAnimProps()
+                Island.unfoldKeyguardStackIfNeeded(preferList = false)
+                if (!Island.exitNativeMusicKeyguard()) {
+                    expandAfterMusicKeyguardExit = false
+                }
+                updateClockAvoidanceState(false, animate = true)
+                lastSignature = ""
+                LockIslandHook.diag("anim: musicKeyguard island tap -> exit MusicKeyguard & expand native stack")
+                return
+            }
+
+            // 展开前确保 HwStackScrollAlgorithmImpl 未处于 NUMBER(2) 数量态
+            Island.unfoldKeyguardStackIfNeeded(preferList = false)
+
+            stack.animate().cancel()
+            weHidStack = false
+            stack.visibility = View.VISIBLE
+            stack.alpha = 0f
+            stack.translationY = dpf(44f)
+            stack.scaleX = 0.95f
+            stack.scaleY = 0.95f
+            stack.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(260L)
+                .setInterpolator(easeOut)
+                .withEndAction { resetStackAnimProps() }
+                .start()
+
+            updateClockAvoidanceState(false, animate = true)
+            lastSignature = ""
+            LockIslandHook.diag("anim: expand -> native stack")
+        }
+
+        private fun animateCollapseToIsland(resetAlgoProgressAfter: Boolean = false) {
+            expanded = false
+            shouldHideStack = cachedCfg.hideOriginal
+
+            if (shouldHideStack && stack.visibility == View.VISIBLE) {
+                animatingCollapse = true
+                stack.animate().cancel()
+                stack.animate()
+                    .alpha(0f)
+                    .translationY(dpf(36f))
+                    .scaleX(0.95f)
+                    .scaleY(0.95f)
+                    .setDuration(190L)
+                    .setInterpolator(easeInOut)
+                    .withEndAction {
+                        animatingCollapse = false
+                        if (shouldHideStack && !expanded && isNormalKeyguardLocked()) {
+                            stack.visibility = View.INVISIBLE
+                            weHidStack = true
+                        }
+                        resetStackAnimProps()
+                        if (resetAlgoProgressAfter) {
+                            Island.resetStackAlgoDragProgress()
+                        }
+                    }
+                    .start()
+            } else if (resetAlgoProgressAfter) {
+                Island.resetStackAlgoDragProgress()
+            }
+
+            updateClockAvoidanceState(shouldHideStack, animate = true)
+            animateCapsuleIn(fromOffsetY = -dpf(16f), durationMs = 250L)
+            lastSignature = ""
+            tick()
+            LockIslandHook.diag("anim: collapse -> island")
+        }
+
+        private fun animateCapsuleIn(fromOffsetY: Float, durationMs: Long) {
+            val r = root ?: return
+            val host = capsuleHost ?: return
+            r.visibility = View.VISIBLE
+            host.visibility = View.VISIBLE
+            resetDeckRestState()
+            animatingCapsule = true
+            host.animate().cancel()
+            host.alpha = 0f
+            host.scaleX = 1.10f
+            host.scaleY = 0.88f
+            host.translationY = fromOffsetY
+            host.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .translationY(0f)
+                .setDuration(durationMs)
+                .setInterpolator(easeOut)
+                .withEndAction {
+                    animatingCapsule = false
+                    resetCapsuleAnimProps()
+                }
+                .start()
+        }
+
+        private fun updateClockAvoidanceState(suppress: Boolean, animate: Boolean) {
+            if (lastClockSuppressed != suppress) {
+                lastClockSuppressed = suppress
+                Island.pushClockTop(suppress, animate)
+            }
+        }
+
+        fun onEnteringMusicKeyguard() {
+            runOnMainSyncOrPost {
+                shouldHideStack = false
+                expanded = false
+                expandAfterMusicKeyguardExit = false
+                animatingCollapse = false
+                animatingCapsule = false
+                islandOwnsTouch = false
+                swipingCard = false
+                pullingExpand = false
+                pinnedCardId = null
+                activeCardIndex = 0
+                resetCapsuleAnimProps()
+                resetStackAnimProps()
+                restoreStackIfWeHid()
+                lastClockSuppressed = false
+                lastSignature = ""
+                // 延迟一帧刷新：通知算法按新常驻规则重排（仅留音乐播放器，收起外卖大卡）并在底部亮起锁屏岛
+                root?.visibility = View.GONE
+                Island.resetStackAlgoDragProgress()
+                handler.postDelayed({
+                    Island.resetStackAlgoDragProgress()
+                    tick()
+                }, 120L)
+            }
+        }
+
+        fun onExitingMusicKeyguardImmediate() {
+            runOnMainSyncOrPost {
+                if (expandAfterMusicKeyguardExit) {
+                    expanded = true
+                    shouldHideStack = false
+                    animatingCollapse = false
+                    weHidStack = false
+                    resetStackAnimProps()
+                    stack.visibility = View.VISIBLE
+                    root?.visibility = View.GONE
+                    capsuleHost?.visibility = View.GONE
+                    lastClockSuppressed = false
+                    Island.unfoldKeyguardStackIfNeeded(preferList = false)
+                    return@runOnMainSyncOrPost
+                }
+                if (LockIslandHook.statusBarState == 1 && cachedCfg.enabled && cachedCfg.hideOriginal &&
+                    !isShadeOverlayOpen()
+                ) {
+                    expanded = false
+                    shouldHideStack = true
+                    animatingCollapse = false
+                    resetStackAnimProps()
+                    if (stack.visibility == View.VISIBLE) {
+                        stack.visibility = View.INVISIBLE
+                        weHidStack = true
+                    }
+                    lastClockSuppressed = true
+                }
+            }
+        }
+
+        fun onExitedMusicKeyguard() {
+            runOnMainSyncOrPost {
+                if (!isNormalKeyguardLocked() || !cachedCfg.enabled) {
+                    expandAfterMusicKeyguardExit = false
+                    return@runOnMainSyncOrPost
+                }
+                if (expandAfterMusicKeyguardExit) {
+                    expandAfterMusicKeyguardExit = false
+                    expanded = true
+                    shouldHideStack = false
+                    weHidStack = false
+                    stack.visibility = View.VISIBLE
+                    root?.visibility = View.GONE
+                    capsuleHost?.visibility = View.GONE
+                    Island.unfoldKeyguardStackIfNeeded(preferList = false)
+                    updateClockAvoidanceState(false, animate = true)
+                    lastSignature = ""
+                    tick()
+                    return@runOnMainSyncOrPost
+                }
+                expanded = false
+                pinnedCardId = null
+                activeCardIndex = 0
+                shouldHideStack = cachedCfg.hideOriginal
+                if (shouldHideStack && stack.visibility == View.VISIBLE) {
+                    stack.visibility = View.INVISIBLE
+                    weHidStack = true
+                }
+                lastSignature = ""
+                tick()
+                if (root?.visibility == View.VISIBLE) {
+                    animateCapsuleIn(fromOffsetY = -dpf(12f), durationMs = 240L)
+                }
+            }
+        }
+
+        private fun getOverlaySiblings(): List<View> {
+            overlaySiblings?.let { return it }
+            val parent = stack.parent as? ViewGroup ?: return emptyList()
+            val found = mutableListOf<View>()
+            for (i in 0 until parent.childCount) {
+                val child = parent.getChildAt(i)
+                if (child.javaClass.name in OVERLAY_SIBLING_CLASSES) {
+                    found.add(child)
+                }
+            }
+            if (found.isNotEmpty()) overlaySiblings = found
+            return found
+        }
+
+        private fun isShadeOverlayOpen(): Boolean {
+            val siblings = getOverlaySiblings()
+            for (v in siblings) {
+                if (v.visibility == View.VISIBLE && v.alpha > 0.01f) return true
+            }
+            return false
+        }
+
+        fun onStateEntering(state: Int) {
+            try {
+                if (state == 1) {
+                    expanded = false
+                    expandAfterMusicKeyguardExit = false
+                    animatingCollapse = false
+                    pinnedCardId = null
+                    activeCardIndex = 0
+                    if (cachedCfg.enabled && cachedCfg.hideOriginal && !isShadeOverlayOpen() &&
+                        !Island.isInMusicKeyguardMode()
+                    ) {
+                        shouldHideStack = true
+                        resetStackAnimProps()
+                        if (stack.visibility == View.VISIBLE) {
+                            stack.visibility = View.INVISIBLE
+                            weHidStack = true
+                        }
+                    }
+                } else {
+                    shouldHideStack = false
+                    runOnMainSyncOrPost { exitIslandImmediate() }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        private fun exitIslandImmediate() {
+            shouldHideStack = false
+            animatingCollapse = false
+            animatingCapsule = false
+            expandAfterMusicKeyguardExit = false
+            islandOwnsTouch = false
+            swipingCard = false
+            pullingExpand = false
+            expanded = false
+            pinnedCardId = null
+            activeCardIndex = 0
+            resetCapsuleAnimProps()
+            resetStackAnimProps()
+            root?.visibility = View.GONE
+            restoreStackIfWeHid()
+            updateClockAvoidanceState(false, animate = false)
         }
 
         fun start() {
-            // 绘制前拦截：息屏/亮屏系统重置可见性后，首帧渲染前再藏，防闪现原列表
             try {
                 stack.viewTreeObserver.addOnPreDrawListener {
-                    if (LockIslandHook.statusBarState == 1 && cachedCfg.enabled &&
-                        cachedCfg.hideOriginal && !expanded &&
-                        stack.visibility == View.VISIBLE) {
-                        stack.visibility = View.INVISIBLE; weHidStack = true
-                    }
+                    try {
+                        if (!isKeyguardBaseLocked()) {
+                            if (weHidStack || root?.visibility == View.VISIBLE || expanded) {
+                                exitIslandImmediate()
+                            }
+                        } else if (isNormalKeyguardLocked() && shouldHideStack && !expanded && !animatingCollapse &&
+                            cachedCfg.enabled && cachedCfg.hideOriginal &&
+                            stack.visibility == View.VISIBLE
+                        ) {
+                            stack.visibility = View.INVISIBLE
+                            weHidStack = true
+                        }
+                    } catch (_: Throwable) {}
                     true
                 }
-            } catch (t: Throwable) {}
+            } catch (_: Throwable) {}
+            handler.postDelayed({
+                val cfg = Config.read()
+                cachedCfg = cfg
+                Island.globalCfg = cfg
+                lastDisableFpAvoid = cfg.disableFingerprintAvoidance
+                if (cfg.enabled && cfg.disableFingerprintAvoidance) {
+                    Island.triggerAreaRefreshForFingerprintToggle()
+                }
+            }, 600L)
             handler.post(object : Runnable {
                 override fun run() {
                     try { tick() } catch (t: Throwable) {
@@ -191,7 +2304,7 @@ private object Island {
 
         private fun panelRoot(): ViewGroup? {
             var v: View? = stack
-            var fallback: ViewGroup? = stack.parent as? ViewGroup
+            val fallback: ViewGroup? = stack.parent as? ViewGroup
             while (v != null) {
                 if (v.javaClass.name == LockIslandHook.PANEL_CLASS) return v as ViewGroup
                 v = v.parent as? View
@@ -199,127 +2312,390 @@ private object Island {
             return fallback
         }
 
-        // 面板父容器会拦截锁屏手势吞点击：岛内触摸禁止父级拦截
-        private fun guardTouch(v: View) {
-            v.isClickable = true
-            v.setOnTouchListener { view, ev ->
-                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-                    var par = view.parent
-                    while (par != null) {
-                        par.requestDisallowInterceptTouchEvent(true)
-                        par = par.parent
+        private fun findShortcuts(panel: ViewGroup) {
+            if (leftShortcut != null && rightShortcut != null) return
+            fun walk(v: View) {
+                when (v.javaClass.name) {
+                    "com.hihonor.keyguard.view.FlashlightToolLayout" -> leftShortcut = v
+                    "com.hihonor.keyguard.view.BottomToolsLayout" -> rightShortcut = v
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) walk(v.getChildAt(i))
+                }
+            }
+            walk(panel)
+        }
+
+        private fun findCircleButton(container: View?): View? {
+            if (container == null) return null
+            var best: View? = null
+            fun walk(v: View) {
+                if (v.visibility == View.VISIBLE && v.width in dp(32)..dp(72) && v.height in dp(32)..dp(72)) {
+                    if (Math.abs(v.width - v.height) <= dp(8)) {
+                        if (best == null || v.width < best!!.width) best = v
                     }
                 }
-                false
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) walk(v.getChildAt(i))
+                }
+            }
+            walk(container)
+            return best ?: container
+        }
+
+        private fun syncCapsuleToShortcuts(host: ViewGroup) {
+            val cHost = capsuleHost ?: return
+            val cap = capsule ?: return
+            val back = backCapsule ?: return
+            if (shortcutSynced) return
+            val panel = panelRoot() ?: host
+            findShortcuts(panel)
+            val lBtn = findCircleButton(leftShortcut)
+            val rBtn = findCircleButton(rightShortcut)
+            if (lBtn == null || rBtn == null || lBtn.width <= 0 || rBtn.width <= 0 || host.height <= 0) return
+
+            val hostLoc = IntArray(2)
+            val lLoc = IntArray(2)
+            val rLoc = IntArray(2)
+            host.getLocationOnScreen(hostLoc)
+            lBtn.getLocationOnScreen(lLoc)
+            rBtn.getLocationOnScreen(rLoc)
+
+            val lLeft = lLoc[0] - hostLoc[0]
+            val lRight = lLeft + lBtn.width
+            val rLeft = rLoc[0] - hostLoc[0]
+            val lCenterY = (lLoc[1] - hostLoc[1]) + lBtn.height / 2
+            val btnH = Math.min(lBtn.height, rBtn.height).coerceIn(dp(44), dp(54))
+            val gap = dp(12)
+            val sideMargin = Math.max(lRight + gap, (host.width - rLeft) + gap).coerceIn(dp(72), dp(112))
+            val extraStackSpace = dp(6)
+            val bottomMargin = (host.height - lCenterY - btnH / 2 - extraStackSpace).coerceIn(dp(10), dp(96))
+
+            val hostLp = cHost.layoutParams as? FrameLayout.LayoutParams ?: return
+            hostLp.height = btnH + extraStackSpace
+            hostLp.leftMargin = sideMargin
+            hostLp.rightMargin = sideMargin
+            hostLp.bottomMargin = bottomMargin
+            cHost.layoutParams = hostLp
+
+            (cap.layoutParams as? FrameLayout.LayoutParams)?.let { capLp ->
+                capLp.height = btnH
+                cap.layoutParams = capLp
+            }
+            (back.layoutParams as? FrameLayout.LayoutParams)?.let { bLp ->
+                bLp.height = btnH
+                back.layoutParams = bLp
+            }
+            resetDeckRestState()
+
+            shortcutSynced = true
+            LockIslandHook.diag(
+                "probe: shortcut synced in ${host.javaClass.simpleName} -> capsule h=$btnH side=$sideMargin bottom=$bottomMargin"
+            )
+        }
+
+        private fun applyArtStyle(isMusic: Boolean) {
+            val wrap = artWrap ?: return
+            val art = capsuleArt ?: return
+            val ring = artRing ?: return
+            val lp = wrap.layoutParams as? LinearLayout.LayoutParams ?: return
+            if (isMusic) {
+                val sz = dp(38)
+                if (lp.width != sz || lp.leftMargin != 0) {
+                    lp.width = sz; lp.height = sz; lp.leftMargin = 0
+                    wrap.layoutParams = lp
+                }
+                art.scaleType = ImageView.ScaleType.CENTER_CROP
+                art.setPadding(0, 0, 0, 0)
+                art.background = null
+                art.outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setOval(0, 0, view.width, view.height)
+                    }
+                }
+                art.clipToOutline = true
+                art.invalidateOutline()
+                ring.visibility = View.VISIBLE
+            } else {
+                val sz = dp(32)
+                val ml = dp(4)
+                if (lp.width != sz || lp.leftMargin != ml) {
+                    lp.width = sz; lp.height = sz; lp.leftMargin = ml
+                    wrap.layoutParams = lp
+                }
+                art.scaleType = ImageView.ScaleType.FIT_CENTER
+                art.outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, dpf(8f))
+                    }
+                }
+                art.clipToOutline = true
+                art.invalidateOutline()
+                ring.visibility = View.GONE
             }
         }
 
         private fun ensureRoot(): FrameLayout? {
-            root?.let { if (it.parent != null) return it }
+            root?.let { existing ->
+                if (existing.parent != null) {
+                    if (!mountedInBottomTools) {
+                        val panel = panelRoot()
+                        if (panel != null) {
+                            findShortcuts(panel)
+                            val toolsHost = leftShortcut?.parent as? ViewGroup
+                            if (toolsHost != null && toolsHost !== existing.parent) {
+                                (existing.parent as? ViewGroup)?.removeView(existing)
+                                toolsHost.addView(
+                                    existing,
+                                    ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                )
+                                mountedInBottomTools = true
+                                shortcutSynced = false
+                            }
+                        }
+                    }
+                    return existing
+                }
+            }
             val panel = panelRoot() ?: return null
             if (!probed) { probed = true; probe(panel) }
-            val r = FrameLayout(ctx).apply { isClickable = false; isFocusable = false }
-            // 展开列表
-            expandedBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-            expandedScroll = ScrollView(ctx).apply {
-                background = glass(24, 150); visibility = View.GONE
-                addView(expandedBox)
+            findShortcuts(panel)
+            val mountHost: ViewGroup = (leftShortcut?.parent as? ViewGroup)?.also {
+                mountedInBottomTools = true
+            } ?: panel
+
+            val r = FrameLayout(ctx).apply {
+                isClickable = false
+                isFocusable = false
+                clipChildren = false
+                clipToPadding = false
             }
-            expandedScroll?.let { guardTouch(it) }
-            r.addView(expandedScroll, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, dp(320)).apply {
-                gravity = Gravity.BOTTOM; leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(104)
+
+            val initH = dp(50)
+            val cHost = FrameLayout(ctx).apply {
+                clipChildren = false
+                clipToPadding = false
+            }
+            capsuleHost = cHost
+
+            // 底层背板液态玻璃胶囊
+            val back = LiquidGlassCapsuleView(ctx, isBackDeck = true).apply {
+                visibility = View.GONE
+                scaleX = backRestScale
+                scaleY = backRestScale
+                translationY = backRestTy()
+                alpha = backRestAlpha
+            }
+            backCapsule = back
+            cHost.addView(
+                back,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, initH).apply {
+                    gravity = Gravity.TOP
+                }
+            )
+
+            // 顶层主液态玻璃胶囊（带触点径向流光 + 左侧取色氛围光）
+            val cap = LiquidGlassCapsuleView(ctx, isBackDeck = false).apply {
+                elevation = dpf(5f)
+                isClickable = true
+                setOnClickListener {
+                    haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+                    LockIslandHook.diag("tap: capsule -> expand native notifications")
+                    animateExpandToNative()
+                }
+            }
+            capsule = cap
+
+            val content = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), 0, dp(6), 0)
+            }
+            capsuleContent = content
+
+            val wrap = FrameLayout(ctx).apply {
+                isClickable = true
+                setOnClickListener {
+                    haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+                    if (showingMusic) {
+                        LockIslandHook.diag("tap: albumCover -> opening Honor MusicKeyguard")
+                        onEnteringMusicKeyguard()
+                        if (!Island.enterNativeMusicKeyguard()) {
+                            animateExpandToNative()
+                        }
+                    } else {
+                        animateExpandToNative()
+                    }
+                }
+            }
+            artWrap = wrap
+            capsuleArt = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                clipToOutline = true
+            }
+            wrap.addView(
+                capsuleArt,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            val ring = View(ctx).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.TRANSPARENT)
+                    setStroke(Math.max(1, (0.65f * ctx.resources.displayMetrics.density).toInt()), Color.argb(74, 255, 255, 255))
+                }
+            }
+            artRing = ring
+            wrap.addView(
+                ring,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            content.addView(wrap, LinearLayout.LayoutParams(dp(38), dp(38)))
+
+            val texts = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val titleRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            liveDot = View(ctx).apply {
+                visibility = View.GONE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.argb(235, 76, 217, 100))
+                }
+            }
+            titleRow.addView(liveDot, LinearLayout.LayoutParams(dp(5), dp(5)).apply {
+                rightMargin = dp(4)
             })
-            // 只做胶囊：居中，宽度收在系统原手电/相机快捷钮之间避让
-            val capsule = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                background = glass(32); setPadding(dp(16), dp(8), dp(12), dp(8))
-                setOnClickListener { expanded = !expanded; lastSignature = ""; tick() }
+            capsuleTitle = label("", 12.5f, medium = true)
+            titleRow.addView(
+                capsuleTitle,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            texts.addView(titleRow)
+
+            capsuleSub = label("", 10.5f, medium = false).apply {
+                setTextColor(Color.argb(185, 255, 255, 255))
             }
-            guardTouch(capsule)
-            val texts = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-            capsuleTitle = label("", 15f, true)
-            capsuleSub = label("", 13f).apply { setTextColor(Color.argb(200, 255, 255, 255)) }
-            texts.addView(capsuleTitle); texts.addView(capsuleSub)
-            capsule.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            badge = label("", 12f, true).apply {
-                gravity = Gravity.CENTER; background = glass(12, 160)
-                setPadding(dp(8), dp(2), dp(8), dp(2))
+            texts.addView(
+                capsuleSub,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+            )
+            content.addView(
+                texts,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(9)
+                    rightMargin = dp(4)
+                }
+            )
+
+            badge = label("", 10f, medium = true).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    cornerRadius = dpf(9f)
+                    setColor(Color.argb(66, 255, 255, 255))
+                }
+                setPadding(dp(6), dp(3), dp(6), dp(3))
             }
-            capsule.addView(badge)
-            playBtn = label("⏸", 18f).apply {
-                gravity = Gravity.CENTER; visibility = View.GONE
-                setPadding(dp(10), 0, dp(4), 0)
-                setOnClickListener { togglePlay() }
+            content.addView(badge, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) })
+
+            playBtn = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                visibility = View.GONE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.argb(42, 255, 255, 255))
+                }
+                setPadding(dp(9), dp(9), dp(9), dp(9))
+                setImageDrawable(playPauseVector)
+                isClickable = true
+                setOnClickListener {
+                    haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+                    LockIslandHook.diag("tap: playBtn")
+                    togglePlay()
+                }
             }
-            playBtn?.let { guardTouch(it) }
-            capsule.addView(playBtn)
-            r.addView(capsule, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, dp(64)).apply {
-                gravity = Gravity.BOTTOM; leftMargin = dp(88); rightMargin = dp(88); bottomMargin = dp(28)
+            content.addView(playBtn, LinearLayout.LayoutParams(dp(38), dp(38)))
+
+            cap.addView(
+                content,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+
+            pageDots = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+            }
+            cap.addView(
+                pageDots,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    bottomMargin = dp(3)
+                }
+            )
+
+            cHost.addView(
+                cap,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, initH).apply {
+                    gravity = Gravity.TOP
+                }
+            )
+
+            r.addView(cHost, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, initH + dp(6)
+            ).apply {
+                gravity = Gravity.BOTTOM; leftMargin = dp(84); rightMargin = dp(84); bottomMargin = dp(26)
             })
-            panel.addView(r, ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            mountHost.addView(
+                r,
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+            LockIslandHook.diag("probe: root mounted into ${mountHost.javaClass.simpleName} (inBottomTools=$mountedInBottomTools)")
             root = r
             return r
         }
 
         private fun probe(panel: ViewGroup) {
             try {
-                val sb = StringBuilder("probe tree:\n")
-                fun walk(v: View, depth: Int) {
-                    if (depth > 6) return
-                    val n = v.javaClass.name
-                    if (depth <= 3 || n.contains("Keyguard") || n.contains("Shortcut") ||
-                        n.contains("Affordance") || n.contains("Bottom") || n.contains("Notification")) {
-                        sb.append("  ".repeat(depth)).append(n)
-                            .append(" id=").append(v.id)
-                            .append(" vis=").append(v.visibility)
-                            .append(" h=").append(v.height).append('\n')
-                    }
-                    if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
-                }
-                walk(panel, 0)
-                LockIslandHook.diag(sb.toString().take(6000))
+                getOverlaySiblings()
+                findShortcuts(panel)
             } catch (t: Throwable) { LockIslandHook.diag("probe failed: ${t.message}") }
         }
 
-        /** 只许 KEYGUARD(1) 显示。SHADE_LOCKED(2)=锁屏下拉通知/控制中心，
-         *  v0.1.0 误当锁屏导致控制中心叠加错乱、原列表被藏。 */
-        private fun locked(): Boolean {
+        private fun isKeyguardBaseLocked(): Boolean {
+            if (isShadeOverlayOpen()) return false
             val s = LockIslandHook.statusBarState
-            if (s != -1) return s == 1 && !panelExpanding()
+            if (s != -1) return s == 1
             return try {
-                (ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked &&
-                    !panelExpanding()
-            } catch (t: Throwable) { false }
+                (ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
+            } catch (_: Throwable) { false }
         }
 
-        /** 面板展开度>0 说明正在下拉（状态未切走的过渡帧也退场） */
-        private fun panelExpanding(): Boolean {
-            val panel = panelRoot() ?: return false
-            if (!expandFieldSearched) {
-                expandFieldSearched = true
-                var cls: Class<*>? = panel.javaClass
-                while (cls != null && expandField == null) {
-                    for (f in cls.declaredFields) {
-                        val n = f.name.lowercase()
-                        if ((f.type == Float::class.javaPrimitiveType || f.type == Float::class.java) &&
-                            (n.contains("expandedfraction") || n.contains("expansionfraction") ||
-                             n.contains("panelfraction"))) {
-                            f.isAccessible = true; expandField = f
-                            LockIslandHook.diag("probe: panel expand field ${f.name}")
-                            break
-                        }
-                    }
-                    cls = cls.superclass
-                }
-                if (expandField == null) LockIslandHook.diag("probe: panel expand field not found")
-            }
-            val f = expandField ?: return false
-            return try { (f.get(panel) as? Number)?.toFloat()?.let { it > 0.02f } ?: false }
-            catch (t: Throwable) { false }
-        }
+        private fun isNormalKeyguardLocked(): Boolean =
+            isKeyguardBaseLocked() && !Island.isInMusicKeyguardMode()
 
         private fun restoreStackIfWeHid() {
             if (weHidStack) {
@@ -328,52 +2704,94 @@ private object Island {
             }
         }
 
-        /** 状态变化立即执行门控，不等轮询 */
         fun applyGate() {
-            handler.post {
+            runOnMainSyncOrPost {
                 try {
-                    if (!locked()) {
-                        root?.visibility = View.GONE
-                        expanded = false
-                        restoreStackIfWeHid()
+                    if (!isKeyguardBaseLocked()) {
+                        exitIslandImmediate()
+                    } else {
+                        tick()
                     }
-                } catch (t: Throwable) {}
+                } catch (_: Throwable) {}
             }
+        }
+
+        private fun fieldsForSbn(cls: Class<*>): List<Field> = sbnFieldCache.computeIfAbsent(cls) {
+            val priority = mutableListOf<Field>()
+            val others = mutableListOf<Field>()
+            var c: Class<*>? = cls
+            while (c != null && c != Any::class.java && c != View::class.java && c != ViewGroup::class.java) {
+                for (f in c.declaredFields) {
+                    val t = f.type
+                    if (t.isPrimitive || t == String::class.java || t.isArray) continue
+                    try {
+                        f.isAccessible = true
+                        if (StatusBarNotification::class.java.isAssignableFrom(t) ||
+                            t.name.contains("NotificationEntry")
+                        ) priority.add(f) else others.add(f)
+                    } catch (_: Throwable) {}
+                }
+                c = c.superclass
+            }
+            priority + others
+        }
+
+        private fun fieldsForEntry(cls: Class<*>): List<Field> = entryFieldCache.computeIfAbsent(cls) {
+            val priority = mutableListOf<Field>()
+            val others = mutableListOf<Field>()
+            var c: Class<*>? = cls
+            while (c != null && c != Any::class.java) {
+                for (f in c.declaredFields) {
+                    val t = f.type
+                    if (t.isPrimitive || t == String::class.java || t.isArray) continue
+                    try {
+                        f.isAccessible = true
+                        if (StatusBarNotification::class.java.isAssignableFrom(t)) priority.add(f)
+                        else others.add(f)
+                    } catch (_: Throwable) {}
+                }
+                c = c.superclass
+            }
+            priority + others
+        }
+
+        private fun readRowRedacted(row: View): Boolean? {
+            try {
+                val hwPublic = XposedHelpers.callMethod(row, "isHwShowingPublic") as? Boolean
+                if (hwPublic != null) return hwPublic
+            } catch (_: Throwable) {}
+            try {
+                return XposedHelpers.getBooleanField(row, "mShowingPublic")
+            } catch (_: Throwable) {}
+            return null
         }
 
         private fun collectNotifs(): List<NotifItem> {
             val out = LinkedHashMap<String, NotifItem>()
             fun sbnOf(v: View): StatusBarNotification? {
-                var cls: Class<*>? = v.javaClass
-                while (cls != null) {
-                    for (f in cls.declaredFields) {
-                        try {
-                            f.isAccessible = true
-                            val value = f.get(v) ?: continue
-                            if (value is StatusBarNotification) return value
-                            if (value.javaClass.name.contains("NotificationEntry")) {
-                                var ec: Class<*>? = value.javaClass
-                                while (ec != null) {
-                                    for (ef in ec.declaredFields) {
-                                        try {
-                                            ef.isAccessible = true
-                                            val ev = ef.get(value)
-                                            if (ev is StatusBarNotification) return ev
-                                        } catch (t: Throwable) {}
-                                    }
-                                    ec = ec.superclass
-                                }
+                for (f in fieldsForSbn(v.javaClass)) {
+                    try {
+                        val value = f.get(v) ?: continue
+                        if (value is StatusBarNotification) return value
+                        if (value.javaClass.name.contains("NotificationEntry")) {
+                            for (ef in fieldsForEntry(value.javaClass)) {
+                                try {
+                                    val ev = ef.get(value)
+                                    if (ev is StatusBarNotification) return ev
+                                } catch (_: Throwable) {}
                             }
-                        } catch (t: Throwable) {}
-                    }
-                    cls = cls.superclass
+                        }
+                    } catch (_: Throwable) {}
                 }
                 return null
             }
             fun walk(v: View) {
                 val n = v.javaClass.name
                 if (n.contains("NotificationRow") || n.contains("ExpandableNotification")) {
-                    sbnOf(v)?.let { out[it.key] = NotifItem(it) }
+                    sbnOf(v)?.let { sbn ->
+                        out[sbn.key] = NotifItem(sbn, v, readRowRedacted(v))
+                    }
+                    return
                 }
                 if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
             }
@@ -388,124 +2806,780 @@ private object Island {
                 sessions.firstOrNull {
                     it.playbackState?.state == PlaybackState.STATE_PLAYING
                 } ?: sessions.firstOrNull()
-            } catch (t: Throwable) { null }
+            } catch (_: Throwable) { null }
         }
 
         private fun hideContent(): Boolean {
             return try {
-                Settings.Secure.getInt(ctx.contentResolver,
-                    "lock_screen_allow_private_notifications", 1) == 0
-            } catch (t: Throwable) { false }
+                Settings.Secure.getInt(
+                    ctx.contentResolver,
+                    "lock_screen_allow_private_notifications", 1
+                ) == 0
+            } catch (_: Throwable) { false }
         }
 
-        private fun tick() {
-            val cfg = Config.read(); cachedCfg = cfg
-            val isLocked = locked()
-            if (!cfg.enabled || !isLocked) {
-                root?.visibility = View.GONE
-                restoreStackIfWeHid()
-                expanded = false
-                return
+        private fun extractAlbumBitmap(meta: MediaMetadata?): Bitmap? {
+            if (meta == null) return null
+            meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)?.let { return it }
+            meta.getBitmap(MediaMetadata.METADATA_KEY_ART)?.let { return it }
+            meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)?.let { return it }
+            for (key in listOf(
+                MediaMetadata.METADATA_KEY_ALBUM_ART_URI,
+                MediaMetadata.METADATA_KEY_ART_URI,
+                MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI,
+            )) {
+                val uriStr = meta.getString(key) ?: continue
+                try {
+                    ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { stream ->
+                        BitmapFactory.decodeStream(stream)?.let { return it }
+                    }
+                } catch (_: Throwable) {}
             }
-            val r = ensureRoot() ?: return
-            val notifs = collectNotifs()
-            media = if (cfg.musicPriority) activeMedia() else null
-            val m = media
-            val playing = m?.playbackState?.state == PlaybackState.STATE_PLAYING
-            val hasMedia = m != null && (playing || m.metadata != null)
-            if (!hasMedia && notifs.isEmpty()) {
-                r.visibility = View.GONE
-                restoreStackIfWeHid()
-                return
-            }
-            r.visibility = View.VISIBLE
-            r.bringToFront()
-            if (cfg.hideOriginal && !expanded) {
-                if (stack.visibility == View.VISIBLE) {
-                    stack.visibility = View.INVISIBLE; weHidStack = true
-                }
-            } else restoreStackIfWeHid()
+            return null
+        }
 
-            val priv = hideContent()
-            val sig = buildString {
-                append(notifs.joinToString(",") { it.sbn.key + it.sbn.postTime })
-                append('|').append(m?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE))
-                append(playing).append(expanded).append(priv)
+        private fun bindMusicArtwork(iv: ImageView?, m: MediaController) {
+            if (iv == null) return
+            Island.getNativeAlbumDrawable()?.let { drw ->
+                iv.setImageDrawable(drw)
+                iv.visibility = View.VISIBLE
+                capsule?.setAccentColor(sampleVibrantColor(drw))
+                return
             }
-            if (sig == lastSignature) return
-            lastSignature = sig
+            extractAlbumBitmap(m.metadata)?.let { bmp ->
+                iv.setImageBitmap(bmp)
+                iv.visibility = View.VISIBLE
+                capsule?.setAccentColor(sampleVibrantColor(null, bmp))
+                return
+            }
+            setAppIcon(iv, m.packageName)
+        }
+
+        private fun extractRowIconDrawable(row: View?): Drawable? {
+            if (row == null) return null
+            var visibleIcon: Drawable? = null
+            var anyIcon: Drawable? = null
+            fun walk(v: View, branchVisible: Boolean) {
+                if (visibleIcon != null) return
+                val curVis = branchVisible && v.visibility == View.VISIBLE
+                if (v is ImageView && v.id == android.R.id.icon && v.drawable != null) {
+                    val d = v.drawable.constantState?.newDrawable()?.mutate() ?: v.drawable
+                    if (curVis) {
+                        visibleIcon = d
+                        return
+                    } else if (anyIcon == null) {
+                        anyIcon = d
+                    }
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) walk(v.getChildAt(i), curVis)
+                }
+            }
+            try {
+                if (row is ViewGroup) {
+                    for (i in 0 until row.childCount) walk(row.getChildAt(i), true)
+                }
+            } catch (_: Throwable) {}
+            return visibleIcon ?: anyIcon
+        }
+
+        private fun bindNotificationIcon(iv: ImageView?, item: NotifItem) {
+            if (iv == null) return
+            iv.setPadding(0, 0, 0, 0)
+            iv.background = null
+
+            extractRowIconDrawable(item.rowView)?.let { drw ->
+                iv.setImageDrawable(drw)
+                iv.visibility = View.VISIBLE
+                capsule?.setAccentColor(sampleVibrantColor(drw))
+                return
+            }
+            try {
+                val large = item.sbn.notification.getLargeIcon()?.loadDrawable(ctx)
+                if (large != null) {
+                    iv.setImageDrawable(large)
+                    iv.visibility = View.VISIBLE
+                    capsule?.setAccentColor(sampleVibrantColor(large))
+                    return
+                }
+            } catch (_: Throwable) {}
+            try {
+                val small = item.sbn.notification.smallIcon?.loadDrawable(ctx)?.mutate()
+                if (small != null) {
+                    val accent = item.sbn.notification.color.takeIf { it != 0 }
+                        ?: Color.argb(64, 255, 255, 255)
+                    iv.background = GradientDrawable().apply {
+                        cornerRadius = dpf(8f)
+                        setColor(accent)
+                    }
+                    iv.setPadding(dp(6), dp(6), dp(6), dp(6))
+                    small.setTint(Color.WHITE)
+                    iv.setImageDrawable(small)
+                    iv.visibility = View.VISIBLE
+                    capsule?.setAccentColor(
+                        if (item.sbn.notification.color != 0) item.sbn.notification.color
+                        else Color.rgb(176, 218, 255)
+                    )
+                    return
+                }
+            } catch (_: Throwable) {}
+            setAppIcon(iv, item.sbn.packageName)
+        }
+
+        private fun bindPlayPauseIcon(iv: ImageView?, playing: Boolean) {
+            if (iv == null) return
+            val nativeDrw = Island.getNativePlayPauseDrawable()
+            if (nativeDrw != null) {
+                nativeDrw.setTint(Color.argb(245, 255, 255, 255))
+                iv.setImageDrawable(nativeDrw)
+            } else {
+                playPauseVector.setPlaying(playing)
+                iv.setImageDrawable(playPauseVector)
+            }
+        }
+
+        private fun collectVisibleTexts(v: View?, out: MutableList<String>, limit: Int = 6) {
+            if (v == null || out.size >= limit) return
+            if (v.visibility != View.VISIBLE || v.alpha < 0.05f) return
+            if (v is TextView) {
+                val t = v.text?.toString()?.trim()?.replace("\n", " ") ?: ""
+                if (t.length >= 2 && !out.contains(t)) {
+                    out.add(t)
+                }
+                return
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    collectVisibleTexts(v.getChildAt(i), out, limit)
+                    if (out.size >= limit) return
+                }
+            }
+        }
+
+        private fun extractCardViewIconDrawable(cardView: View?): Drawable? {
+            if (cardView == null) return null
+            val contentRoot = try {
+                XposedHelpers.callMethod(cardView, "getCardContentView") as? View
+            } catch (_: Throwable) { null } ?: cardView
+            var best: Drawable? = null
+            var bestScore = Int.MIN_VALUE
+            fun walk(v: View) {
+                if (v.visibility != View.VISIBLE || v.alpha < 0.05f) return
+                if (v is ImageView && v.drawable != null) {
+                    val w = v.width
+                    val h = v.height
+                    // 优先选择正方形中等尺寸的应用/服务图标，避开背景大图或极小装饰点
+                    val minSide = dp(16)
+                    val maxSide = dp(64)
+                    val score = if (w in minSide..maxSide && h in minSide..maxSide) {
+                        val sqPenalty = Math.abs(w - h)
+                        1000 - sqPenalty
+                    } else if (w == 0 || h == 0) {
+                        val dw = v.drawable.intrinsicWidth
+                        val dh = v.drawable.intrinsicHeight
+                        if (dw in 24..256 && dh in 24..256 && Math.abs(dw - dh) <= 32) 500 else -100
+                    } else -200
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = v.drawable.constantState?.newDrawable()?.mutate() ?: v.drawable
+                    }
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) walk(v.getChildAt(i))
+                }
+            }
+            try { walk(contentRoot) } catch (_: Throwable) {}
+            return if (bestScore > 0) best else null
+        }
+
+        private fun parseDynamicCardRecord(record: Any?, view: View?): DynamicLiveItem? {
+            if (record == null && view == null) return null
+            try {
+                val cardView = view ?: try {
+                    XposedHelpers.getObjectField(record, "dynamicCardView") as? View
+                } catch (_: Throwable) { null }
+                if (cardView != null && cardView.visibility == View.GONE) return null
+                // 过滤悬浮横幅态，避免锁屏重复
+                val isHeadsUp = try {
+                    cardView != null && XposedHelpers.getBooleanField(cardView, "mIsHeadsUp")
+                } catch (_: Throwable) { false }
+                if (isHeadsUp && cardView?.parent !== stack) return null
+
+                val rec = record ?: try {
+                    if (cardView != null) XposedHelpers.getObjectField(cardView, "mDynamicCardRecord") else null
+                } catch (_: Throwable) { null } ?: return null
+
+                val recClassName = rec.javaClass.name
+                val rawKey = try { XposedHelpers.getObjectField(rec, "key") as? String } catch (_: Throwable) { null }
+                    ?: try { if (cardView != null) XposedHelpers.callMethod(cardView, "getRecordKey") as? String else null } catch (_: Throwable) { null }
+                    ?: "dyn:${System.identityHashCode(rec)}"
+                val recPkg = try { XposedHelpers.getObjectField(rec, "packageName") as? String } catch (_: Throwable) { null } ?: ""
+                val recService = try { XposedHelpers.getObjectField(rec, "serviceName") as? String } catch (_: Throwable) { null } ?: ""
+                val recSmallIcon = try { XposedHelpers.getObjectField(rec, "smallIcon") as? android.graphics.drawable.Icon } catch (_: Throwable) { null }
+                val recTs = try { XposedHelpers.getLongField(rec, "cardStartShowTimeStamp") } catch (_: Throwable) { 0L }
+                val recBrand = try {
+                    val custom = XposedHelpers.getIntField(rec, "customBrandColor")
+                    if (custom != 0) custom else XposedHelpers.getIntField(rec, "brandColor")
+                } catch (_: Throwable) { 0 }
+
+                // 子类 1：通知型实况卡（NotificationDynamicCardRecord，自带 StatusBarNotification）
+                if (recClassName == LockIslandHook.NOTIF_CARD_RECORD_CLASS) {
+                    val sbn = try {
+                        XposedHelpers.getObjectField(rec, "sbn") as? StatusBarNotification
+                    } catch (_: Throwable) { null }
+                    if (sbn != null) {
+                        val pkg = sbn.packageName.ifEmpty { recPkg }
+                        val appName = appLabel(pkg).ifEmpty { recService }
+                        val extras = sbn.notification.extras
+                        val nTitle = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
+                        val nText = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+                        val viewTexts = mutableListOf<String>()
+                        val contentV = try {
+                            if (cardView != null) XposedHelpers.callMethod(cardView, "getCardContentView") as? View else null
+                        } catch (_: Throwable) { null } ?: cardView
+                        collectVisibleTexts(contentV, viewTexts)
+                        val title = nTitle.ifEmpty { viewTexts.firstOrNull() ?: appName }
+                        val sub = when {
+                            nText.isNotEmpty() && nText != title -> nText
+                            viewTexts.size >= 2 && viewTexts[1] != title -> viewTexts[1]
+                            appName.isNotEmpty() && appName != title -> appName
+                            else -> "实况通知"
+                        }
+                        val icon = sbn.notification.getLargeIcon() ?: recSmallIcon ?: sbn.notification.smallIcon
+                        val color = sbn.notification.color.takeIf { it != 0 } ?: recBrand
+                        return DynamicLiveItem(
+                            key = rawKey,
+                            pkg = pkg,
+                            title = title,
+                            subtitle = sub,
+                            postTime = if (sbn.postTime > 0L) sbn.postTime else if (recTs > 0L) recTs else System.currentTimeMillis(),
+                            cardView = cardView,
+                            icon = icon,
+                            brandColor = color,
+                            backingSbnKey = sbn.key,
+                        )
+                    }
+                }
+
+                // 子类 2：交互型实况卡（InteractionDynamicCardRecord：外卖/打车/航班等灵动胶囊卡）
+                var pkg = recPkg
+                var serviceName = recService
+                var capsuleIcon: android.graphics.drawable.Icon? = null
+                var brandColor = recBrand
+                val capsuleParts = mutableListOf<String>()
+
+                if (recClassName == LockIslandHook.INTERACTION_CARD_RECORD_CLASS) {
+                    val displayInfo = try {
+                        XposedHelpers.getObjectField(rec, "displayInfo")
+                    } catch (_: Throwable) { null }
+                    if (displayInfo != null) {
+                        try {
+                            val hp = XposedHelpers.callMethod(displayInfo, "getHostPackageName") as? String
+                            if (!hp.isNullOrBlank()) pkg = hp
+                        } catch (_: Throwable) {}
+                        try {
+                            val sn = XposedHelpers.callMethod(displayInfo, "getServiceName") as? String
+                            if (!sn.isNullOrBlank()) serviceName = sn
+                        } catch (_: Throwable) {}
+                        try {
+                            val capInfo = XposedHelpers.callMethod(displayInfo, "getCapsuleInfo")
+                            val capData = if (capInfo != null) XposedHelpers.callMethod(capInfo, "getCapsuleData") else null
+                            if (capData != null) {
+                                try {
+                                    val mt = XposedHelpers.callMethod(capData, "getMainText")?.toString()?.trim()
+                                    if (!mt.isNullOrBlank() && !capsuleParts.contains(mt)) capsuleParts.add(mt)
+                                } catch (_: Throwable) {}
+                                try {
+                                    @Suppress("UNCHECKED_CAST")
+                                    val mc = XposedHelpers.callMethod(capData, "getMainContent") as? Array<String>
+                                    mc?.forEach { s ->
+                                        val t = s.trim()
+                                        if (t.isNotEmpty() && !capsuleParts.contains(t)) capsuleParts.add(t)
+                                    }
+                                } catch (_: Throwable) {}
+                                try {
+                                    @Suppress("UNCHECKED_CAST")
+                                    val sc = XposedHelpers.callMethod(capData, "getSubContent") as? Array<String>
+                                    sc?.forEach { s ->
+                                        val t = s.trim()
+                                        if (t.isNotEmpty() && !capsuleParts.contains(t)) capsuleParts.add(t)
+                                    }
+                                } catch (_: Throwable) {}
+                                try {
+                                    capsuleIcon = XposedHelpers.callMethod(capData, "getFirstIcon") as? android.graphics.drawable.Icon
+                                } catch (_: Throwable) {}
+                                if (brandColor == 0) {
+                                    try {
+                                        val cb = XposedHelpers.callMethod(capData, "getCustomBrandColor") as? Int ?: 0
+                                        val b = XposedHelpers.callMethod(capData, "getBrandColor") as? Int ?: 0
+                                        brandColor = if (cb != 0) cb else b
+                                    } catch (_: Throwable) {}
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
+
+                val appName = if (pkg.isNotEmpty()) appLabel(pkg) else serviceName
+                val viewTexts = mutableListOf<String>()
+                val contentV = try {
+                    if (cardView != null) XposedHelpers.callMethod(cardView, "getCardContentView") as? View else null
+                } catch (_: Throwable) { null } ?: cardView
+                collectVisibleTexts(contentV, viewTexts)
+
+                // 过滤出实时状态/进度文案（剔除纯应用名，保留如「已接单 / 骑手距您 300m / 预计 12:45 送达」）
+                val isSystemHost = pkg == "com.hihonor.assistant" || pkg == "com.hihonor.android.launcher" ||
+                    pkg == "com.android.systemui" || appName.contains("YOYO", ignoreCase = true)
+                val statusParts = capsuleParts.filter { it != appName && it != pkg }
+                val detailParts = viewTexts.filter { it != appName && it != pkg }
+
+                val title: String
+                val subtitle: String
+                when {
+                    detailParts.isNotEmpty() -> {
+                        title = detailParts[0]
+                        val extra = detailParts.getOrNull(1)
+                            ?: statusParts.firstOrNull { it != title && !title.contains(it) }
+                        subtitle = when {
+                            extra != null && (isSystemHost || extra.length >= 8 || appName.isEmpty() || extra.contains(appName)) -> extra
+                            extra != null -> "$appName · $extra"
+                            !isSystemHost && appName.isNotEmpty() -> appName
+                            else -> "实况通知"
+                        }
+                    }
+                    statusParts.isNotEmpty() -> {
+                        title = statusParts[0]
+                        val extra = statusParts.getOrNull(1)
+                        subtitle = when {
+                            extra != null && (isSystemHost || extra.length >= 8 || appName.isEmpty() || extra.contains(appName)) -> extra
+                            extra != null -> "$appName · $extra"
+                            !isSystemHost && appName.isNotEmpty() -> appName
+                            else -> "实况通知"
+                        }
+                    }
+                    appName.isNotEmpty() -> {
+                        title = appName
+                        subtitle = serviceName.takeIf {
+                            it.isNotEmpty() && it != appName && it.any { ch -> ch.code > 127 }
+                        } ?: "实况通知"
+                    }
+                    else -> return null
+                }
+
+                return DynamicLiveItem(
+                    key = rawKey,
+                    pkg = pkg,
+                    title = title,
+                    subtitle = subtitle,
+                    postTime = if (recTs > 0L) recTs else System.currentTimeMillis(),
+                    cardView = cardView,
+                    icon = capsuleIcon ?: recSmallIcon,
+                    brandColor = brandColor,
+                )
+            } catch (_: Throwable) {
+                return null
+            }
+        }
+
+        private fun collectDynamicLiveItems(): List<DynamicLiveItem> {
+            val out = LinkedHashMap<String, DynamicLiveItem>()
+            // 1. 直接遍历锁屏通知栈内的 DynamicCardView
+            fun walk(v: View) {
+                if (v.javaClass.name == LockIslandHook.DYNAMIC_CARD_VIEW_CLASS) {
+                    parseDynamicCardRecord(null, v)?.let { item -> out[item.key] = item }
+                    return
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) walk(v.getChildAt(i))
+                }
+            }
+            try { walk(stack) } catch (_: Throwable) {}
+
+            // 2. 补充读取 NotificationCenterCardManager.dynamicCardMap（确保音乐锁屏或折叠态同样可见）
+            try {
+                val cl = LockIslandHook.systemUiClassLoader
+                if (cl != null) {
+                    val mgrCls = XposedHelpers.findClass(LockIslandHook.DYNAMIC_CARD_MANAGER_CLASS, cl)
+                    val mgr = XposedHelpers.getStaticObjectField(mgrCls, "mNotificationCenterCardManager")
+                    if (mgr != null) {
+                        val map = XposedHelpers.getObjectField(mgr, "dynamicCardMap") as? Map<*, *>
+                        map?.values?.forEach { rec ->
+                            parseDynamicCardRecord(rec, null)?.let { item ->
+                                if (!out.containsKey(item.key)) out[item.key] = item
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+
+            val list = out.values.sortedByDescending { it.postTime }
+            val sig = list.joinToString(";") { "${it.pkg}:${it.title}|${it.subtitle}" }
+            if (sig != Island.lastLoggedLiveSig) {
+                Island.lastLoggedLiveSig = sig
+                if (list.isNotEmpty()) {
+                    LockIslandHook.diag("liveCard: count=${list.size} -> $sig")
+                }
+            }
+            return list
+        }
+
+        private fun bindLiveIcon(iv: ImageView?, live: DynamicLiveItem) {
+            if (iv == null) return
+            iv.setPadding(0, 0, 0, 0)
+            iv.background = null
+
+            // 1. 优先用实况胶囊/记录自带图标（如淘宝外卖骑手图标）
+            try {
+                val drw = live.icon?.loadDrawable(ctx)?.mutate()
+                if (drw != null) {
+                    iv.setImageDrawable(drw)
+                    iv.visibility = View.VISIBLE
+                    val aura = if (live.brandColor != 0) live.brandColor else sampleVibrantColor(drw)
+                    capsule?.setAccentColor(aura)
+                    return
+                }
+            } catch (_: Throwable) {}
+
+            // 2. 次选用 DynamicCardView 卡片内图标
+            extractCardViewIconDrawable(live.cardView)?.let { drw ->
+                iv.setImageDrawable(drw)
+                iv.visibility = View.VISIBLE
+                val aura = if (live.brandColor != 0) live.brandColor else sampleVibrantColor(drw)
+                capsule?.setAccentColor(aura)
+                return
+            }
+
+            // 3. 兜底使用宿主应用图标
+            if (live.pkg.isNotEmpty()) {
+                setAppIcon(iv, live.pkg)
+                if (live.brandColor != 0) capsule?.setAccentColor(live.brandColor)
+            } else {
+                iv.visibility = View.GONE
+            }
+        }
+
+        private fun buildPriorityCards(
+            notifs: List<NotifItem>,
+            dynamicLives: List<DynamicLiveItem>,
+            m: MediaController?,
+            hasMedia: Boolean,
+            playing: Boolean,
+            privSetting: Boolean,
+        ): List<IslandCard> {
+            val musicCards = mutableListOf<IslandCard>()
+            val liveCards = mutableListOf<IslandCard>()
+            val normalCards = mutableListOf<IslandCard>()
 
             if (hasMedia && m != null) {
                 val title = m.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "正在播放"
                 val artist = m.metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
-                capsuleTitle?.text = title
-                capsuleSub?.text = if (artist.isNotEmpty()) artist else m.packageName
-                playBtn?.visibility = View.VISIBLE
-                playBtn?.text = if (playing) "⏸" else "▶"
-            } else {
-                val latest = notifs.first()
-                val secret = priv || latest.sbn.notification.visibility == Notification.VISIBILITY_SECRET
-                capsuleTitle?.text = if (secret) appLabel(latest.sbn.packageName)
-                    else latest.title.ifEmpty { appLabel(latest.sbn.packageName) }
-                capsuleSub?.text = if (secret) "通知内容已隐藏" else latest.text
-                playBtn?.visibility = View.GONE
+                musicCards.add(
+                    IslandCard(
+                        id = "media:${m.packageName}",
+                        tier = CardTier.MUSIC,
+                        pkg = m.packageName,
+                        title = title,
+                        subtitle = if (artist.isNotEmpty()) artist else appLabel(m.packageName),
+                        postTime = Long.MAX_VALUE,
+                        media = m,
+                        playing = playing,
+                    )
+                )
             }
-            badge?.text = if (notifs.size > 1) "+${notifs.size - 1}" else ""
-            badge?.visibility = if (notifs.size > 1) View.VISIBLE else View.GONE
-            renderExpanded(notifs, priv)
+
+            // 先入队荣耀自研 DynamicCardView 实况通知（外卖/打车/航班等），并记录对应 sbnKey 防重复
+            val dynamicSbnKeys = HashSet<String>()
+            for (live in dynamicLives) {
+                live.backingSbnKey?.let { dynamicSbnKeys.add(it) }
+                liveCards.add(
+                    IslandCard(
+                        id = "live:${live.key}",
+                        tier = CardTier.LIVE,
+                        pkg = live.pkg,
+                        title = live.title,
+                        subtitle = live.subtitle,
+                        postTime = live.postTime,
+                        live = live,
+                    )
+                )
+            }
+
+            val mediaPkg = if (hasMedia) m?.packageName else null
+            for (item in notifs) {
+                if (item.sbn.key in dynamicSbnKeys) continue
+                if (mediaPkg != null && item.sbn.packageName == mediaPkg && item.isMediaTransport()) {
+                    continue
+                }
+                val vis = item.sbn.notification.visibility
+                val secret = when {
+                    vis == Notification.VISIBILITY_PUBLIC -> false
+                    item.rowRedacted != null -> item.rowRedacted
+                    else -> privSetting || vis == Notification.VISIBILITY_SECRET
+                }
+                val title = if (secret) appLabel(item.sbn.packageName)
+                else item.title.ifEmpty { appLabel(item.sbn.packageName) }
+                val sub = if (secret) "通知内容已隐藏" else item.text
+                val isLive = item.isLiveNotification()
+                val card = IslandCard(
+                    id = "notif:${item.sbn.key}",
+                    tier = if (isLive) CardTier.LIVE else CardTier.NORMAL,
+                    pkg = item.sbn.packageName,
+                    title = title,
+                    subtitle = sub,
+                    postTime = item.sbn.postTime,
+                    notif = item,
+                    secret = secret,
+                )
+                if (isLive) liveCards.add(card) else normalCards.add(card)
+            }
+
+            liveCards.sortByDescending { it.postTime }
+            normalCards.sortByDescending { it.postTime }
+            return musicCards + liveCards + normalCards
+        }
+
+        private fun renderPageDots(total: Int, active: Int) {
+            val container = pageDots ?: return
+            if (total <= 1) {
+                container.visibility = View.GONE
+                return
+            }
+            container.visibility = View.VISIBLE
+            container.removeAllViews()
+            val maxDots = Math.min(total, 5)
+            val mappedActive = if (total <= 5) active else ((active * (maxDots - 1)) / (total - 1))
+            for (i in 0 until maxDots) {
+                val isCur = i == mappedActive
+                val dot = View(ctx).apply {
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpf(2f)
+                        setColor(if (isCur) Color.argb(232, 255, 255, 255) else Color.argb(92, 255, 255, 255))
+                    }
+                }
+                val w = if (isCur) dp(8) else dp(3)
+                val h = dp(3)
+                container.addView(dot, LinearLayout.LayoutParams(w, h).apply {
+                    if (i > 0) leftMargin = dp(3)
+                })
+            }
+        }
+
+        private fun renderCurrentCard() {
+            if (cards.isEmpty()) return
+            if (activeCardIndex >= cards.size) activeCardIndex = 0
+            val card = cards[activeCardIndex]
+            val multi = cards.size > 1
+
+            backCapsule?.visibility = if (multi) View.VISIBLE else View.GONE
+            renderPageDots(cards.size, activeCardIndex)
+
+            if (card.tier == CardTier.MUSIC && card.media != null) {
+                showingMusic = true
+                activeMediaCtrl = card.media
+                applyArtStyle(isMusic = true)
+                liveDot?.visibility = View.GONE
+                capsuleTitle?.text = card.title
+                capsuleSub?.text = card.subtitle
+                capsuleSub?.visibility = if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE
+                bindMusicArtwork(capsuleArt, card.media)
+                playBtn?.visibility = View.VISIBLE
+                bindPlayPauseIcon(playBtn, card.playing)
+                badge?.visibility = View.GONE
+            } else {
+                showingMusic = false
+                activeMediaCtrl = null
+                applyArtStyle(isMusic = false)
+                liveDot?.visibility = if (card.tier == CardTier.LIVE) View.VISIBLE else View.GONE
+                capsuleTitle?.text = card.title
+                capsuleSub?.text = card.subtitle
+                capsuleSub?.visibility = if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE
+                val live = card.live
+                val notif = card.notif
+                when {
+                    live != null -> bindLiveIcon(capsuleArt, live)
+                    notif != null -> bindNotificationIcon(capsuleArt, notif)
+                    else -> setAppIcon(capsuleArt, card.pkg)
+                }
+                playBtn?.visibility = View.GONE
+                if (multi) {
+                    badge?.text = "${activeCardIndex + 1}/${cards.size}"
+                    badge?.visibility = View.VISIBLE
+                } else {
+                    badge?.visibility = View.GONE
+                }
+            }
+        }
+
+        private fun logStateIfChanged(isLocked: Boolean, liveCount: Int, normalCount: Int, hasMedia: Boolean) {
+            val cur = "st=${LockIslandHook.statusBarState} locked=$isLocked ov=${isShadeOverlayOpen()} " +
+                "mk=${Island.isInMusicKeyguardMode()} root=${root?.visibility} stack=${stack.visibility} " +
+                "weHid=$weHidStack clkSup=$lastClockSuppressed noFpAvoid=${cachedCfg.disableFingerprintAvoidance} " +
+                "m=$hasMedia live=$liveCount norm=$normalCount idx=$activeCardIndex/${cards.size} exp=$expanded"
+            if (cur != lastDiagState) {
+                lastDiagState = cur
+                LockIslandHook.diag("gate: $cur")
+            }
+        }
+
+        private fun tick() {
+            val cfg = Config.read()
+            cachedCfg = cfg
+            Island.globalCfg = cfg
+            if (lastDisableFpAvoid != null && lastDisableFpAvoid != cfg.disableFingerprintAvoidance) {
+                Island.triggerAreaRefreshForFingerprintToggle()
+            }
+            lastDisableFpAvoid = cfg.disableFingerprintAvoidance
+
+            val baseLocked = isKeyguardBaseLocked()
+            if (!cfg.enabled || !baseLocked) {
+                exitIslandImmediate()
+                logStateIfChanged(baseLocked, 0, 0, false)
+                return
+            }
+
+            val inMusicKeyguard = Island.isInMusicKeyguardMode()
+            val r = ensureRoot() ?: return
+            val host = r.parent as? ViewGroup
+            if (host != null) syncCapsuleToShortcuts(host)
+
+            val notifs = collectNotifs()
+            val dynamicLives = collectDynamicLiveItems()
+            val m = if (cfg.musicPriority) activeMedia() else null
+            val playing = m?.playbackState?.state == PlaybackState.STATE_PLAYING
+            val hasMedia = m != null && (playing || m.metadata != null)
+            val priv = hideContent()
+
+            val allCards = buildPriorityCards(notifs, dynamicLives, m, hasMedia, playing, priv)
+
+            // 音乐锁屏下：底部锁屏岛取代原厂「● N 个通知」，仅展示「非音乐通知」（实况 > 普通），无则自动隐藏
+            if (inMusicKeyguard) {
+                val nonMusicCards = allCards.filter { it.tier != CardTier.MUSIC }
+                cards = nonMusicCards
+                shouldHideStack = false
+                restoreStackIfWeHid()
+                lastClockSuppressed = false
+                val liveCount = nonMusicCards.count { it.tier == CardTier.LIVE }
+                val normalCount = nonMusicCards.count { it.tier == CardTier.NORMAL }
+                if (nonMusicCards.isEmpty() || expanded) {
+                    if (!animatingCapsule) {
+                        r.visibility = View.GONE
+                        capsuleHost?.visibility = View.GONE
+                    }
+                    logStateIfChanged(true, liveCount, normalCount, hasMedia)
+                    return
+                }
+                activeCardIndex = pinnedCardId?.let { pid ->
+                    nonMusicCards.indexOfFirst { it.id == pid }.takeIf { it >= 0 }
+                } ?: 0
+                if (pinnedCardId != null && nonMusicCards.none { it.id == pinnedCardId }) {
+                    pinnedCardId = null
+                }
+                r.visibility = View.VISIBLE
+                capsuleHost?.visibility = View.VISIBLE
+                if (host != null && host.childCount > 0 && host.getChildAt(host.childCount - 1) !== r) {
+                    r.bringToFront()
+                }
+                logStateIfChanged(true, liveCount, normalCount, hasMedia)
+
+                val curCard = nonMusicCards[activeCardIndex]
+                val sig = buildString {
+                    append("mk|").append(activeCardIndex).append('/').append(nonMusicCards.size).append('|')
+                    append(curCard.id).append('|').append(curCard.tier).append('|')
+                    append(curCard.title).append('|').append(curCard.subtitle).append('|')
+                    append(curCard.secret)
+                }
+                if (sig == lastSignature) return
+                lastSignature = sig
+                renderCurrentCard()
+                return
+            }
+
+            cards = allCards
+            if (allCards.isEmpty()) {
+                exitIslandImmediate()
+                logStateIfChanged(true, 0, 0, false)
+                return
+            }
+
+            activeCardIndex = pinnedCardId?.let { pid ->
+                allCards.indexOfFirst { it.id == pid }.takeIf { it >= 0 }
+            } ?: 0
+            if (pinnedCardId != null && allCards.none { it.id == pinnedCardId }) {
+                pinnedCardId = null
+            }
+
+            val liveCount = allCards.count { it.tier == CardTier.LIVE }
+            val normalCount = allCards.count { it.tier == CardTier.NORMAL }
+
+            if (expanded) {
+                shouldHideStack = false
+                if (!animatingCapsule) {
+                    r.visibility = View.GONE
+                    capsuleHost?.visibility = View.GONE
+                }
+                restoreStackIfWeHid()
+                updateClockAvoidanceState(false, animate = true)
+                logStateIfChanged(true, liveCount, normalCount, hasMedia)
+                return
+            }
+
+            r.visibility = View.VISIBLE
+            capsuleHost?.visibility = View.VISIBLE
+            if (host != null && host.childCount > 0 && host.getChildAt(host.childCount - 1) !== r) {
+                r.bringToFront()
+            }
+            shouldHideStack = cfg.hideOriginal
+            if (shouldHideStack) {
+                if (!animatingCollapse && stack.visibility == View.VISIBLE) {
+                    stack.visibility = View.INVISIBLE
+                    weHidStack = true
+                }
+                updateClockAvoidanceState(true, animate = true)
+            } else {
+                restoreStackIfWeHid()
+                updateClockAvoidanceState(false, animate = true)
+            }
+            logStateIfChanged(true, liveCount, normalCount, hasMedia)
+
+            val curCard = allCards[activeCardIndex]
+            val sig = buildString {
+                append(activeCardIndex).append('/').append(allCards.size).append('|')
+                append(curCard.id).append('|').append(curCard.tier).append('|')
+                append(curCard.title).append('|').append(curCard.subtitle).append('|')
+                append(curCard.playing).append('|').append(curCard.secret)
+            }
+            if (sig == lastSignature) return
+            lastSignature = sig
+
+            renderCurrentCard()
+        }
+
+        private fun setAppIcon(iv: ImageView?, pkg: String) {
+            if (iv == null) return
+            try {
+                val drw = ctx.packageManager.getApplicationIcon(pkg)
+                iv.setImageDrawable(drw)
+                iv.visibility = View.VISIBLE
+                capsule?.setAccentColor(sampleVibrantColor(drw))
+            } catch (_: Throwable) {
+                iv.visibility = View.GONE
+            }
         }
 
         private fun appLabel(pkg: String): String = try {
             ctx.packageManager.getApplicationLabel(
-                ctx.packageManager.getApplicationInfo(pkg, 0)).toString()
-        } catch (t: Throwable) { pkg }
-
-        private fun renderExpanded(notifs: List<NotifItem>, priv: Boolean) {
-            val box = expandedBox ?: return
-            expandedScroll?.visibility = if (expanded) View.VISIBLE else View.GONE
-            if (!expanded) return
-            box.removeAllViews()
-            val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
-            for (item in notifs.take(20)) {
-                val secret = priv ||
-                    item.sbn.notification.visibility == Notification.VISIBILITY_SECRET
-                val row = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(16), dp(10), dp(16), dp(10))
-                    setOnClickListener {
-                        try {
-                            item.sbn.notification.contentIntent?.send()
-                        } catch (t: Throwable) {
-                            LockIslandHook.diag("contentIntent failed: ${t.message}")
-                        }
-                    }
-                }
-                guardTouch(row)
-                row.addView(label(
-                    (if (secret) appLabel(item.sbn.packageName)
-                     else item.title.ifEmpty { appLabel(item.sbn.packageName) }) +
-                        "  " + fmt.format(Date(item.sbn.postTime)), 14f, true))
-                if (!secret && item.text.isNotEmpty()) {
-                    row.addView(label(item.text, 13f).apply {
-                        maxLines = 2
-                        setTextColor(Color.argb(200, 255, 255, 255))
-                    })
-                }
-                box.addView(row)
-            }
-            if (notifs.isEmpty()) {
-                box.addView(label("没有通知", 14f).apply { setPadding(dp(16), dp(12), dp(16), dp(12)) })
-            }
-        }
+                ctx.packageManager.getApplicationInfo(pkg, 0)
+            ).toString()
+        } catch (_: Throwable) { pkg }
 
         private fun togglePlay() {
-            val m = media ?: return
+            val m = activeMediaCtrl ?: return
             try {
                 if (m.playbackState?.state == PlaybackState.STATE_PLAYING) m.transportControls.pause()
                 else m.transportControls.play()
                 lastSignature = ""
+                handler.postDelayed({ tick() }, 80)
             } catch (t: Throwable) { LockIslandHook.diag("media toggle failed: ${t.message}") }
         }
-
     }
 }
