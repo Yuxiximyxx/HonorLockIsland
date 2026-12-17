@@ -6,6 +6,7 @@ import android.app.Notification
 import android.content.Context
 import android.content.res.Resources
 import android.graphics.Bitmap
+import android.graphics.BlendMode
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
@@ -673,6 +674,9 @@ private class LiquidGlassCapsuleView(
     private var auraAnim: ValueAnimator? = null
     private var lastW = 0
     private var lastH = 0
+    // 真玻璃模式：0=未上（渐变兜底） 1=荣耀 HnMaterial 液态玻璃 2=系统区域背景模糊
+    private var glassMode = 0
+    private var glassSig = ""
 
     init {
         setWillNotDraw(false)
@@ -749,7 +753,7 @@ private class LiquidGlassCapsuleView(
             // 背板：略柔和、半透明亮银烟玻璃
             bodyPaint.shader = LinearGradient(
                 0f, 0f, 0f, fh,
-                intArrayOf(Color.argb(72, 90, 102, 120), Color.argb(96, 30, 36, 46)),
+                intArrayOf(Color.argb(46, 90, 102, 120), Color.argb(64, 30, 36, 46)),
                 null,
                 Shader.TileMode.CLAMP
             )
@@ -763,7 +767,13 @@ private class LiquidGlassCapsuleView(
             // 主胶囊：更通透偏亮的液态玻璃（对齐荣耀原生通知卡片通透反光质感）
             bodyPaint.shader = LinearGradient(
                 0f, 0f, 0f, fh,
-                intArrayOf(
+                // 真玻璃在场时基底只留薄 tint，让 backdrop 模糊/折射透出来；
+                // 未上玻璃（兜底）才用较实的渐变保可读（规范 6.2 非采样磨砂）。
+                if (glassMode != 0) intArrayOf(
+                    Color.argb(34, 120, 134, 152),
+                    Color.argb(26, 48, 56, 68),
+                    Color.argb(44, 28, 34, 44),
+                ) else intArrayOf(
                     Color.argb(86, 120, 134, 152),
                     Color.argb(74, 48, 56, 68),
                     Color.argb(98, 28, 34, 44),
@@ -785,6 +795,127 @@ private class LiquidGlassCapsuleView(
         lastW = w
         lastH = h
         rebuildStaticShaders(w, h)
+        if (!isBackDeck && w > 0 && h > 0) post { applySystemGlass() }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!isBackDeck) post { applySystemGlass() }
+    }
+
+    override fun onDetachedFromWindow() {
+        // 材质绑在窗口图层上，脱离后重挂要重新下发
+        glassSig = ""
+        super.onDetachedFromWindow()
+    }
+
+    /**
+     * 主胶囊上真玻璃（规范 6.7 宿主进程口径）：胶囊活在
+     * SystemUI 窗口内，Kyant 采不到宿主画面，改走系统材质——
+     * 首选荣耀 HnMaterialManager.setHnMaterial（layerBackdrop，
+     * 与魔方 mos-input-glass 同一条已实证的路：模糊+折射+边缘
+     * 高光，采样源是胶囊背后的锁屏内容，不含胶囊自身）；
+     * 失败回退 Android 12+ 区域背景模糊
+     * （ViewRootImpl.createBackgroundBlurDrawable，只模糊不折射）；
+     * 再失败保留渐变磨砂兜底（6.2 非采样口径，不冒充液态）。
+     * 背板胶囊不上材质：它垫在主胶囊正后方，上了会被主胶囊
+     * 采进 backdrop 违反采样红线，只做低 alpha 磨砂+高光描边。
+     */
+    private fun applySystemGlass() {
+        if (isBackDeck || width <= 0 || height <= 0 || !isAttachedToWindow) return
+        val sig = "${width}x$height"
+        if (sig == glassSig && glassMode != 0) return
+        val radiusPx = height / 2f
+        try {
+            val m = "com.hihonor.android.graphics.material."
+            val a = m + "atomiceffect."
+            fun call(o: Any, name: String, types: Array<Class<*>>, vararg args: Any?) {
+                o.javaClass.getMethod(name, *types).invoke(o, *args)
+            }
+            val mat = Class.forName(m + "HnLiquidGlassMaterial").getConstructor().newInstance()
+            val blurCls = Class.forName(a + "BlurParamEx")
+            val blur = blurCls.getConstructor().newInstance()
+            call(blur, "setRadius", arrayOf(Float::class.javaPrimitiveType!!), 60f)
+            call(blur, "setSaturation", arrayOf(Float::class.javaPrimitiveType!!), 1.4f)
+            call(
+                blur, "setBrightnessParams",
+                arrayOf(
+                    Float::class.javaPrimitiveType!!, Float::class.javaPrimitiveType!!,
+                    Float::class.javaPrimitiveType!!, Float::class.javaPrimitiveType!!,
+                ), 0f, 0f, 0f, 0f,
+            )
+            call(
+                blur, "setMultiMaskColors",
+                arrayOf(IntArray::class.java, Array<BlendMode>::class.java),
+                intArrayOf(0x26B3B3B3, 0x00FFFFFF),
+                arrayOf(BlendMode.LUMINOSITY, BlendMode.PLUS),
+            )
+            call(mat, "setBlurParamEx", arrayOf(blurCls), blur)
+            val glassCls = Class.forName(a + "GlassParamEx")
+            val glass = glassCls.getConstructor().newInstance()
+            call(glass, "setRefraction", arrayOf(Float::class.javaPrimitiveType!!), 0.3f)
+            call(glass, "setThickness", arrayOf(Float::class.javaPrimitiveType!!), 0.6f)
+            call(glass, "setDepth", arrayOf(Float::class.javaPrimitiveType!!), 0.5f)
+            call(glass, "setDispersion", arrayOf(Float::class.javaPrimitiveType!!), 0.2f)
+            call(mat, "setGlassParamEx", arrayOf(glassCls), glass)
+            val edgeCls = Class.forName(a + "EdgeLightParamEx")
+            val edge = edgeCls.getConstructor().newInstance()
+            call(edge, "setAngle", arrayOf(Int::class.javaPrimitiveType!!), 250)
+            call(edge, "setThickness", arrayOf(Float::class.javaPrimitiveType!!), 6f)
+            call(edge, "setColor", arrayOf(Int::class.javaPrimitiveType!!), 0x4DFFFFFF)
+            call(mat, "setEdgeLightParamEx", arrayOf(edgeCls), edge)
+            val shapeCls = Class.forName(a + "ShapeParamEx")
+            @Suppress("UNCHECKED_CAST")
+            val shapeEnum = Class.forName(a + "ShapeParamEx\$Shape") as Class<out Enum<*>>
+            val shape = shapeCls.getConstructor(shapeEnum, Float::class.javaPrimitiveType)
+                .newInstance(java.lang.Enum.valueOf(shapeEnum, "RRect"), radiusPx)
+            call(mat, "setShapeParamEx", arrayOf(shapeCls), shape)
+            val opt = Class.forName(m + "HnMaterialOpt").getConstructor().newInstance()
+            call(opt, "setClearBackground", arrayOf(Boolean::class.javaPrimitiveType!!), true)
+            call(opt, "setLayerBackdrop", arrayOf(Boolean::class.javaPrimitiveType!!), true)
+            val mgr = Class.forName(m + "HnMaterialManager")
+            mgr.getMethod(
+                "setHnMaterial", View::class.java,
+                Class.forName(m + "HnMaterial"), opt.javaClass,
+            ).invoke(null, this, mat, opt)
+            glassMode = 1
+            glassSig = sig
+            rebuildStaticShaders(width, height)
+            invalidate()
+            LockIslandHook.diag("glass: HnMaterial liquid glass applied $sig")
+            return
+        } catch (t: Throwable) {
+            LockIslandHook.diag("glass: HnMaterial failed: ${t.message}")
+        }
+        try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE)
+                as? android.view.WindowManager
+            if (wm == null || !wm.isCrossWindowBlurEnabled) {
+                LockIslandHook.diag("glass: cross-window blur disabled, gradient fallback")
+                return
+            }
+            val vri = View::class.java.getMethod("getViewRootImpl").invoke(this)
+                ?: return
+            val bd = vri.javaClass.getMethod("createBackgroundBlurDrawable")
+                .invoke(vri) as Drawable
+            bd.javaClass.getMethod("setBlurRadius", Int::class.javaPrimitiveType)
+                .invoke(bd, (60f * density).toInt())
+            bd.javaClass.getMethod(
+                "setCornerRadius",
+                Float::class.javaPrimitiveType, Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType, Float::class.javaPrimitiveType,
+            ).invoke(bd, radiusPx, radiusPx, radiusPx, radiusPx)
+            bd.javaClass.getMethod("setColor", Int::class.javaPrimitiveType)
+                .invoke(bd, Color.argb(48, 28, 34, 44))
+            background = bd
+            glassMode = 2
+            glassSig = sig
+            rebuildStaticShaders(width, height)
+            invalidate()
+            LockIslandHook.diag("glass: region background blur applied $sig")
+        } catch (t: Throwable) {
+            LockIslandHook.diag("glass: region blur failed: ${t.message}")
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
