@@ -694,14 +694,13 @@ private data class IslandCard(
  */
 private class LiquidGlassCapsuleView(
     context: Context,
-    private val isBackDeck: Boolean = false,
+    var isFrontRole: Boolean = true,
 ) : FrameLayout(context) {
     private val density = context.resources.displayMetrics.density
     private val pillRect = RectF()
     private val clipPath = Path()
 
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val liftPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -712,16 +711,14 @@ private class LiquidGlassCapsuleView(
     private var glowIntensity = 0f
     private var auraBoost = 0f
     private var rimBoost = 0f
-    private var deckRiseProgress = 0f
     private var auraColor = Color.WHITE
     private var backplaneColor = Island.nativeBackplaneColor
     private var darkForeground = Island.isDarkForeground
-    // 原生玻璃等级：0=未启用 1=KeyguardBlurUtils 2=ViewBlur同参layerBackdrop液态玻璃（自带EdgeLight，无窗口层闪烁冲突）
+    // 原生玻璃等级：0=未启用 1=KeyguardBlurUtils 2=ViewBlur同参layerBackdrop液态玻璃（自带EdgeLight）
     private var nativeBlurMode = 0
     private var nativeBlurSig = ""
     private var glowAnim: ValueAnimator? = null
     private var auraAnim: ValueAnimator? = null
-    private var riseAnim: ValueAnimator? = null
     private var lastW = 0
     private var lastH = 0
     // 回退真玻璃模式：0=未上（渐变兜底） 1=荣耀 HnMaterial 液态玻璃 2=系统区域背景模糊
@@ -754,9 +751,8 @@ private class LiquidGlassCapsuleView(
         }
     }
 
+    /** 实验模式：双胶囊均挂载同款 layerBackdrop 真液态玻璃，支持物理角色互换零瞬移 */
     fun refreshNativeBlur(force: Boolean = false) {
-        // 背板不上材质：垫在主胶囊正后方，上了会被主胶囊采进 backdrop（采样红线）
-        if (isBackDeck) return
         if (width > 0 && height > 0) {
             val sig = "${width}x$height"
             if (!force && sig == nativeBlurSig && nativeBlurMode != 0) return
@@ -768,7 +764,7 @@ private class LiquidGlassCapsuleView(
     }
 
     fun onPressDown(localX: Float, localY: Float, onIconArea: Boolean) {
-        if (isBackDeck) return
+        if (!isFrontRole) return
         glowX = localX
         glowY = localY
         animateGlow(1f, 110L)
@@ -776,14 +772,13 @@ private class LiquidGlassCapsuleView(
     }
 
     fun onPressMove(localX: Float, localY: Float) {
-        if (isBackDeck) return
+        if (!isFrontRole) return
         glowX = localX
         glowY = localY
         invalidate()
     }
 
     fun onPressEnd() {
-        if (isBackDeck) return
         animateGlow(0f, 240L)
         animateAura(0f, 260L)
     }
@@ -791,39 +786,6 @@ private class LiquidGlassCapsuleView(
     fun setPullHighlight(progress: Float) {
         rimBoost = progress.coerceIn(0f, 1f)
         invalidate()
-    }
-
-    /** 底层背板专用：随上浮进度 0→1 动态对齐主胶囊 +0.08 提亮色阶，消除交接瞬间的暗→亮微闪（严格不上模糊材质） */
-    fun setDeckRiseProgress(progress: Float) {
-        if (!isBackDeck) return
-        riseAnim?.cancel()
-        val p = progress.coerceIn(0f, 1f)
-        if (Math.abs(deckRiseProgress - p) > 0.005f) {
-            deckRiseProgress = p
-            if (lastW > 0 && lastH > 0) rebuildFallbackShaders(lastW, lastH)
-            invalidate()
-        }
-    }
-
-    fun animateDeckRise(target: Float, durationMs: Long) {
-        if (!isBackDeck) return
-        riseAnim?.cancel()
-        val clamped = target.coerceIn(0f, 1f)
-        if (Math.abs(deckRiseProgress - clamped) <= 0.005f) {
-            deckRiseProgress = clamped
-            if (lastW > 0 && lastH > 0) rebuildFallbackShaders(lastW, lastH)
-            invalidate()
-            return
-        }
-        riseAnim = ValueAnimator.ofFloat(deckRiseProgress, clamped).apply {
-            duration = durationMs
-            addUpdateListener {
-                deckRiseProgress = it.animatedValue as Float
-                if (lastW > 0 && lastH > 0) rebuildFallbackShaders(lastW, lastH)
-                invalidate()
-            }
-            start()
-        }
     }
 
     private fun animateGlow(target: Float, durationMs: Long) {
@@ -857,33 +819,16 @@ private class LiquidGlassCapsuleView(
         val g = Color.green(backplaneColor)
         val b = Color.blue(backplaneColor)
         val rawA = Color.alpha(backplaneColor).coerceIn(28, 165)
-        // 真玻璃在场时压薄 tint 让 backdrop 透出；背板不上材质防采样串扰，底色压薄到与主胶囊同级避免发黑，
-        // 并用纯 2D 微白提亮层（liftPaint）匹配主胶囊 HnMaterial 的 brightness=0.08，随上浮进度 0→1 平滑对齐明度。
+        // 双卡均挂同款真液态玻璃，底色统一压薄避免重复压暗发灰
         val glassOn = nativeBlurMode != 0 || glassMode != 0
         val a = when {
-            isBackDeck -> rawA.coerceAtMost(22)
             nativeBlurMode == 2 -> rawA.coerceAtMost(26)
             glassOn -> rawA.coerceAtMost(48)
             else -> rawA
         }
         bodyPaint.shader = null
         bodyPaint.color = Color.argb(a, r, g, b)
-
-        if (isBackDeck) {
-            val p = deckRiseProgress.coerceIn(0f, 1f)
-            val liftMin = if (darkForeground) 16 else 22
-            val liftMax = if (darkForeground) 30 else 44
-            val liftA = (liftMin + (liftMax - liftMin) * p).toInt().coerceIn(0, 60)
-            liftPaint.color = Color.argb(liftA, 255, 255, 255)
-        } else {
-            liftPaint.color = Color.TRANSPARENT
-        }
-
-        val sheenA = if (isBackDeck) {
-            (18 + (16 * deckRiseProgress)).toInt()
-        } else {
-            if (darkForeground) 26 else 22
-        }
+        val sheenA = if (darkForeground) 26 else 22
         sheenPaint.shader = LinearGradient(
             0f, 0f, 0f, fh * 0.52f,
             intArrayOf(Color.argb(sheenA, 255, 255, 255), Color.argb(0, 255, 255, 255)),
@@ -896,7 +841,7 @@ private class LiquidGlassCapsuleView(
         super.onSizeChanged(w, h, oldw, oldh)
         lastW = w
         lastH = h
-        if (w > 0 && h > 0 && !isBackDeck) {
+        if (w > 0 && h > 0) {
             val sig = "${w}x$h"
             if (sig != nativeBlurSig || nativeBlurMode == 0) {
                 nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
@@ -904,12 +849,12 @@ private class LiquidGlassCapsuleView(
             }
         }
         rebuildFallbackShaders(w, h)
-        if (!isBackDeck && nativeBlurMode == 0 && w > 0 && h > 0) post { applySystemGlass() }
+        if (nativeBlurMode == 0 && w > 0 && h > 0) post { applySystemGlass() }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (!isBackDeck) post {
+        post {
             if (width > 0 && height > 0) {
                 val sig = "${width}x$height"
                 if (sig != nativeBlurSig || nativeBlurMode == 0) {
@@ -930,20 +875,8 @@ private class LiquidGlassCapsuleView(
         super.onDetachedFromWindow()
     }
 
-    /**
-     * 主胶囊上真玻璃（规范 6.7 宿主进程口径）：胶囊活在
-     * SystemUI 窗口内，Kyant 采不到宿主画面，改走系统材质——
-     * 首选荣耀 HnMaterialManager.setHnMaterial（layerBackdrop，
-     * 与魔方 mos-input-glass 同一条已实证的路：模糊+折射+边缘
-     * 高光，采样源是胶囊背后的锁屏内容，不含胶囊自身）；
-     * 失败回退 Android 12+ 区域背景模糊
-     * （ViewRootImpl.createBackgroundBlurDrawable，只模糊不折射）；
-     * 再失败保留渐变磨砂兜底（6.2 非采样口径，不冒充液态）。
-     * 背板胶囊不上材质：它垫在主胶囊正后方，上了会被主胶囊
-     * 采进 backdrop 违反采样红线，只做低 alpha 磨砂+高光描边。
-     */
     private fun applySystemGlass() {
-        if (isBackDeck || width <= 0 || height <= 0 || !isAttachedToWindow) return
+        if (width <= 0 || height <= 0 || !isAttachedToWindow) return
         val sig = "${width}x$height"
         if (sig == glassSig && glassMode != 0) return
         val radiusPx = height / 2f
@@ -1045,15 +978,13 @@ private class LiquidGlassCapsuleView(
         if (w <= 0 || h <= 0) return
         if (w != lastW || h != lastH) {
             lastW = w; lastH = h
-            if (!isBackDeck) {
-                val sig = "${w}x$h"
-                if (sig != nativeBlurSig || nativeBlurMode == 0) {
-                    nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
-                    if (nativeBlurMode != 0) nativeBlurSig = sig
-                }
+            val sig = "${w}x$h"
+            if (sig != nativeBlurSig || nativeBlurMode == 0) {
+                nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
+                if (nativeBlurMode != 0) nativeBlurSig = sig
             }
             rebuildFallbackShaders(w, h)
-            if (!isBackDeck && nativeBlurMode == 0) post { applySystemGlass() }
+            if (nativeBlurMode == 0) post { applySystemGlass() }
         }
         val fw = w.toFloat()
         val fh = h.toFloat()
@@ -1066,17 +997,14 @@ private class LiquidGlassCapsuleView(
         canvas.save()
         canvas.clipPath(clipPath)
 
-        // 1. 与手电筒/相机同源的自适应底色（背板叠微白提亮层对齐主胶囊 brightness=0.08，消除暗→亮跳变）
+        // 1. 与手电筒/相机同源的自适应底色（原生玻璃开启时不叠加额外灰罩）
         canvas.drawRoundRect(pillRect, radius, radius, bodyPaint)
-        if (isBackDeck) {
-            canvas.drawRoundRect(pillRect, radius, radius, liftPaint)
-            canvas.drawRoundRect(pillRect, radius, radius, sheenPaint)
-        } else if (nativeBlurMode == 0 && glassMode == 0) {
+        if (nativeBlurMode == 0 && glassMode == 0) {
             canvas.drawRoundRect(pillRect, radius, radius, sheenPaint)
         }
 
-        // 2. 左侧封面/图标取色光晕：常态零串色，仅在按压左侧图标/封面时绽放（单色图标用纯白柔光）
-        if (!isBackDeck && auraBoost > 0.01f) {
+        // 2. 左侧封面/图标取色光晕：常态零串色，仅在按压前卡左侧图标/封面时绽放（单色图标用纯白柔光）
+        if (isFrontRole && auraBoost > 0.01f) {
             val auraCx = fh * 0.52f
             val auraCy = fh * 0.5f
             val auraRadius = fh * (0.95f + 0.45f * auraBoost)
@@ -1094,8 +1022,8 @@ private class LiquidGlassCapsuleView(
             canvas.drawCircle(auraCx, auraCy, auraRadius, auraPaint)
         }
 
-        // 3. 通用手指触点径向流光（按压/拖动时跟手柔光，中性纯白无冷蓝偏色）
-        if (!isBackDeck && glowIntensity > 0.01f) {
+        // 3. 通用手指触点径向流光（按压时跟手柔光，中性纯白无冷蓝偏色）
+        if (isFrontRole && glowIntensity > 0.01f) {
             val gRadius = fh * 1.45f
             val rgb = if (darkForeground) 0 else 255
             val centerAlpha = ((if (darkForeground) 42 else 108) * glowIntensity).toInt().coerceIn(0, 128)
@@ -1117,35 +1045,18 @@ private class LiquidGlassCapsuleView(
 
         // 4. 优先用 ViewBlur 原生 EdgeLight（nativeBlurMode==2 时已由材质绘制，避免双描边）；
         // 其余模式调用荣耀原厂液态高光描边，并在按压/上拉时叠加柔和反馈边
-        val drewNativeRim = if (nativeBlurMode == 2 && !isBackDeck) {
+        val drewNativeRim = if (nativeBlurMode == 2) {
             true
         } else {
             Island.drawNativeHighlightStroke(canvas, w, h, clipPath)
         }
-        val boost = Math.max(glowIntensity * 0.7f, rimBoost)
-        val backRiseRim = isBackDeck && deckRiseProgress > 0.02f
-        if (!drewNativeRim || (!isBackDeck && boost > 0.02f) || backRiseRim) {
-            val p = deckRiseProgress.coerceIn(0f, 1f)
-            val strokeW = (if (isBackDeck) (0.75f + 0.35f * p) else (0.95f + 0.35f * boost)) * density
+        val boost = if (isFrontRole) Math.max(glowIntensity * 0.7f, rimBoost) else 0f
+        if (!drewNativeRim || boost > 0.02f) {
+            val strokeW = (0.95f + 0.35f * boost) * density
             val rimRgb = if (darkForeground) 30 else 255
-            val topLeftA = when {
-                isBackDeck && drewNativeRim -> (56 * p).toInt()
-                isBackDeck -> (78 + (52 * p)).toInt().coerceAtMost(145)
-                drewNativeRim -> (78 * boost).toInt()
-                else -> (128 + (78 * boost).toInt()).coerceAtMost(220)
-            }
-            val midA = when {
-                isBackDeck && drewNativeRim -> (20 * p).toInt()
-                isBackDeck -> (24 + (20 * p)).toInt().coerceAtMost(56)
-                drewNativeRim -> (28 * boost).toInt()
-                else -> (36 + (42 * boost).toInt()).coerceAtMost(110)
-            }
-            val botRightA = when {
-                isBackDeck && drewNativeRim -> (42 * p).toInt()
-                isBackDeck -> (56 + (40 * p)).toInt().coerceAtMost(110)
-                drewNativeRim -> (56 * boost).toInt()
-                else -> (96 + (64 * boost).toInt()).coerceAtMost(185)
-            }
+            val topLeftA = if (drewNativeRim) (78 * boost).toInt() else (128 + (78 * boost).toInt()).coerceAtMost(220)
+            val midA = if (drewNativeRim) (28 * boost).toInt() else (36 + (42 * boost).toInt()).coerceAtMost(110)
+            val botRightA = if (drewNativeRim) (56 * boost).toInt() else (96 + (64 * boost).toInt()).coerceAtMost(185)
             rimPaint.strokeWidth = strokeW
             rimPaint.shader = LinearGradient(
                 0f, 0f, fw, fh,
@@ -2051,9 +1962,42 @@ private object Island {
         private fun dpf(v: Float): Float = v * ctx.resources.displayMetrics.density
 
         private val backRestScale = 0.92f
-        private val backRestAlpha = 0.76f
-        private val backRestContentAlpha = 0.44f
+        private val backRestAlpha = 0.56f
+        private val backRestContentAlpha = 0.62f
         private fun backRestTy(): Float = dpf(5f)
+
+        private fun applyRoleInteractivity(cap: LiquidGlassCapsuleView, slot: CardSlotViews, isFront: Boolean) {
+            cap.isFrontRole = isFront
+            cap.isClickable = isFront
+            slot.artWrap.isClickable = isFront
+            slot.playBtn.isClickable = isFront
+            if (!isFront) {
+                cap.onPressEnd()
+                cap.setPullHighlight(0f)
+            }
+        }
+
+        /** 双真玻璃物理角色互换：已升至中位的原底层卡原地成为新主卡（零瞬移、零换壳），旧主卡退居背后成为新背板 */
+        private fun swapDeckRoles() {
+            val oldFront = capsule ?: return
+            val oldFrontSlot = frontSlot ?: return
+            val newFront = backCapsule ?: return
+            val newFrontSlot = backSlot ?: return
+
+            capsule = newFront
+            frontSlot = newFrontSlot
+            capsuleContent = newFrontSlot.root
+            artWrap = newFrontSlot.artWrap
+
+            backCapsule = oldFront
+            backSlot = oldFrontSlot
+
+            applyRoleInteractivity(oldFront, oldFrontSlot, isFront = false)
+            applyRoleInteractivity(newFront, newFrontSlot, isFront = true)
+
+            newFront.bringToFront()
+            pageDots?.bringToFront()
+        }
 
         fun isSuppressingClockAvoidance(): Boolean =
             shouldHideStack && !expanded && cachedCfg.enabled && cachedCfg.hideOriginal && isNormalKeyguardLocked()
@@ -2222,7 +2166,6 @@ private object Island {
                 back.scaleX = backRestScale
                 back.scaleY = backRestScale
                 back.alpha = backRestAlpha
-                back.setDeckRiseProgress(0f)
             }
             backSlot?.root?.let { bc ->
                 bc.animate().cancel()
@@ -2315,7 +2258,6 @@ private object Island {
                     back.scaleY = bScale
                     back.translationY = backRestTy() * (1f - progress)
                     back.alpha = backRestAlpha + (1f - backRestAlpha) * progress
-                    back.setDeckRiseProgress(progress)
                     backContent?.animate()?.cancel()
                     backContent?.alpha = backRestContentAlpha + (1f - backRestContentAlpha) * progress
                 }
@@ -2390,7 +2332,6 @@ private object Island {
                 ?.setDuration(200L)
                 ?.setInterpolator(easeOut)
                 ?.start()
-            backCapsule?.animateDeckRise(0f, 210L)
             backCapsule?.animate()
                 ?.translationY(backRestTy())
                 ?.scaleX(backRestScale)
@@ -2406,104 +2347,114 @@ private object Island {
                 ?.start()
         }
 
-        /** 越过阈值：抽卡推开 + 底层同步提亮对齐主胶囊色阶并升至中位，主胶囊 1:1 零缩放抖动接力，隔一帧再把新底层柔和补位 */
+        /** 越过阈值：双真玻璃物理角色互换——底层同款真玻璃原地升至中位成为新主卡（零瞬移、零换壳、零明暗微闪），旧主卡柔滑退至背后变新背板 */
         private fun commitDeckCardSwitch(delta: Int) {
             if (cards.size <= 1) {
                 springDeckBackToRest()
                 return
             }
-            val cap = capsule ?: return
-            val content = capsuleContent
-            val back = backCapsule ?: return
-            val backContent = backSlot?.root
+            val oldFront = capsule ?: return
+            val oldContent = capsuleContent
+            val risingBack = backCapsule ?: return
+            val risingContent = backSlot?.root
             val nextIdx = (activeCardIndex + delta + cards.size) % cards.size
             ensureBackPreviewCard(nextIdx)
 
             animatingDeckSwitch = true
-            val slideDist = Math.max(cap.width * 0.62f, dpf(132f))
+            val slideDist = Math.max(oldFront.width * 0.58f, dpf(126f))
             val exitX = if (delta > 0) -slideDist else slideDist
 
-            back.animate().cancel()
-            back.animateDeckRise(1f, 135L)
-            back.animate()
+            risingBack.animate().cancel()
+            risingBack.animate()
+                .translationX(0f)
                 .translationY(0f)
                 .scaleX(1f)
                 .scaleY(1f)
                 .alpha(1f)
-                .setDuration(135L)
+                .setDuration(155L)
                 .setInterpolator(easeInOut)
                 .start()
 
-            backContent?.animate()?.cancel()
-            backContent?.animate()
+            risingContent?.animate()?.cancel()
+            risingContent?.animate()
                 ?.alpha(1f)
-                ?.setDuration(120L)
+                ?.setDuration(135L)
                 ?.setInterpolator(easeOut)
                 ?.start()
 
-            content?.animate()?.cancel()
-            content?.animate()
+            oldContent?.animate()?.cancel()
+            oldContent?.animate()
                 ?.alpha(0f)
                 ?.setDuration(125L)
                 ?.setInterpolator(easeInOut)
                 ?.start()
 
-            cap.animate().cancel()
-            cap.rotation = 0f
-            cap.alpha = 1f
-            cap.animate()
+            oldFront.animate().cancel()
+            oldFront.rotation = 0f
+            oldFront.animate()
                 .translationX(exitX)
-                .scaleX(0.94f)
-                .scaleY(0.92f)
-                .setDuration(135L)
+                .scaleX(0.90f)
+                .scaleY(0.88f)
+                .alpha(0f)
+                .setDuration(155L)
                 .setInterpolator(easeInOut)
                 .withEndAction {
                     activeCardIndex = nextIdx
                     pinnedCardId = cards[nextIdx].id
                     LockIslandHook.diag(
-                        "swipe: deck flip -> $nextIdx/${cards.size} tier=${cards[nextIdx].tier} pkg=${cards[nextIdx].pkg}"
+                        "swipe: dual-glass role swap -> $nextIdx/${cards.size} tier=${cards[nextIdx].tier} pkg=${cards[nextIdx].pkg}"
                     )
-                    lastSignature = ""
 
-                    // 先只更新主胶囊到新卡并在中位原尺寸落位（去掉 0.992 微缩抖动），保持已对齐亮度的背板在背后垫满本帧，避免任何空帧/明暗阶跃
-                    renderFrontCardOnly()
-                    cap.translationX = 0f
-                    cap.rotation = 0f
-                    cap.translationY = 0f
-                    cap.scaleX = 1f
-                    cap.scaleY = 1f
-                    cap.alpha = 1f
-                    cap.setPullHighlight(0f)
-                    content?.let { c ->
-                        c.animate().cancel()
-                        c.translationX = 0f
-                        c.alpha = 1f
+                    // 物理互换角色：已在中位的 risingBack 原地直接成为新主卡，不移动不重绘不换壳！
+                    swapDeckRoles()
+                    val curCard = cards[nextIdx]
+                    showingMusic = curCard.tier == CardTier.MUSIC && curCard.media != null
+                    activeMediaCtrl = if (showingMusic) curCard.media else null
+                    renderPageDots(cards.size, activeCardIndex)
+
+                    // 同步下一条新签名，防止 400ms tick 重复重绘刚接班的新主卡
+                    val nextUp = if (cards.size > 1) cards[(activeCardIndex + 1) % cards.size] else null
+                    lastSignature = buildString {
+                        if (Island.isInMusicKeyguardMode()) append("mk|")
+                        append(activeCardIndex).append('/').append(cards.size).append('|')
+                        append(curCard.id).append('|').append(curCard.tier).append('|')
+                        append(curCard.title).append('|').append(curCard.subtitle).append('|')
+                        if (!Island.isInMusicKeyguardMode()) append(curCard.playing).append('|')
+                        append(curCard.secret)
+                        if (nextUp != null) {
+                            append("|next:").append(nextUp.id).append('|').append(nextUp.title).append('|')
+                                .append(nextUp.subtitle)
+                            if (!Island.isInMusicKeyguardMode()) append('|').append(nextUp.playing)
+                        }
                     }
 
-                    // 隔一帧待主胶囊 HnMaterial 在中位完成首帧合成后，再让背板换上再下一条从深层柔和补位
-                    cap.postOnAnimation {
-                        if (cards.size > 1) {
-                            ensureBackPreviewCard(activeCardIndex + 1)
-                            back.visibility = View.VISIBLE
-                            back.setDeckRiseProgress(0f)
-                            back.translationY = dpf(10f)
-                            back.scaleX = 0.87f
-                            back.scaleY = 0.87f
-                            back.alpha = 0f
-                            backContent?.animate()?.cancel()
-                            backContent?.alpha = backRestContentAlpha
-                            back.animate()
-                                .translationY(backRestTy())
-                                .scaleX(backRestScale)
-                                .scaleY(backRestScale)
-                                .alpha(backRestAlpha)
-                                .setDuration(200L)
-                                .setInterpolator(easeOut)
-                                .withEndAction { animatingDeckSwitch = false }
-                                .start()
-                        } else {
-                            animatingDeckSwitch = false
-                        }
+                    // 退居背后的旧主卡（现已成为新 backCapsule）换上再下一条预览，从更深层柔和浮出到待命位
+                    backPreviewIndex = -1
+                    backPreviewSig = ""
+                    val newBack = backCapsule
+                    val newBackContent = backSlot?.root
+                    if (newBack != null && cards.size > 1) {
+                        ensureBackPreviewCard(activeCardIndex + 1)
+                        newBack.visibility = View.VISIBLE
+                        newBack.translationX = 0f
+                        newBack.translationY = dpf(10f)
+                        newBack.rotation = 0f
+                        newBack.scaleX = 0.87f
+                        newBack.scaleY = 0.87f
+                        newBack.alpha = 0f
+                        newBackContent?.animate()?.cancel()
+                        newBackContent?.alpha = backRestContentAlpha
+                        newBack.animate()
+                            .translationY(backRestTy())
+                            .scaleX(backRestScale)
+                            .scaleY(backRestScale)
+                            .alpha(backRestAlpha)
+                            .setDuration(200L)
+                            .setInterpolator(easeOut)
+                            .withEndAction { animatingDeckSwitch = false }
+                            .start()
+                    } else {
+                        animatingDeckSwitch = false
                     }
                 }
                 .start()
@@ -3109,10 +3060,14 @@ private object Island {
                 bLp.height = btnH
                 back.layoutParams = bLp
             }
+            (pageDots?.layoutParams as? FrameLayout.LayoutParams)?.let { dLp ->
+                dLp.topMargin = (btnH - dp(7)).coerceAtLeast(0)
+                pageDots?.layoutParams = dLp
+            }
             Island.seedColorsFromShortcut(rightShortcut ?: leftShortcut)
             applyAdaptiveAppearance()
             cap.refreshNativeBlur(force = true)
-            back.refreshNativeBlur()
+            back.refreshNativeBlur(force = true)
             resetDeckRestState()
 
             shortcutSynced = true
@@ -3378,8 +3333,34 @@ private object Island {
             }
             capsuleHost = cHost
 
-            // 底层背板胶囊（不上模糊材质防采样串扰，内嵌 1:1 完整镜像排版常驻预显下一条通知）
-            val back = LiquidGlassCapsuleView(ctx, isBackDeck = true).apply {
+            // 双真玻璃对等胶囊（均可互换为主卡/背板，支持原地无瞬移角色互换）
+            fun createGlassDeck(isFront: Boolean): Pair<LiquidGlassCapsuleView, CardSlotViews> {
+                val deck = LiquidGlassCapsuleView(ctx, isFrontRole = isFront).apply {
+                    elevation = 0f
+                    outlineAmbientShadowColor = Color.TRANSPARENT
+                    outlineSpotShadowColor = Color.TRANSPARENT
+                    setOnClickListener {
+                        if (!isFrontRole) return@setOnClickListener
+                        haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+                        LockIslandHook.diag("tap: capsule -> expand native notifications")
+                        animateExpandToNative()
+                    }
+                }
+                val slot = buildCardSlotViews(interactive = true)
+                slot.root.alpha = if (isFront) 1f else backRestContentAlpha
+                applyRoleInteractivity(deck, slot, isFront)
+                deck.addView(
+                    slot.root,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                return deck to slot
+            }
+
+            val (back, bSlot) = createGlassDeck(isFront = false)
+            back.apply {
                 visibility = View.GONE
                 scaleX = backRestScale
                 scaleY = backRestScale
@@ -3387,15 +3368,7 @@ private object Island {
                 alpha = backRestAlpha
             }
             backCapsule = back
-            val bSlot = buildCardSlotViews(interactive = false)
             backSlot = bSlot
-            back.addView(
-                bSlot.root,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
             cHost.addView(
                 back,
                 FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, initH).apply {
@@ -3403,48 +3376,29 @@ private object Island {
                 }
             )
 
-            // 顶层主液态玻璃胶囊（纯平 0dp 无暗影，避免系统黑影破坏与两侧快捷按钮一致的通透暖玻璃质感）
-            val cap = LiquidGlassCapsuleView(ctx, isBackDeck = false).apply {
-                elevation = 0f
-                outlineAmbientShadowColor = Color.TRANSPARENT
-                outlineSpotShadowColor = Color.TRANSPARENT
-                isClickable = true
-                setOnClickListener {
-                    haptic(HapticFeedbackConstants.CONTEXT_CLICK)
-                    LockIslandHook.diag("tap: capsule -> expand native notifications")
-                    animateExpandToNative()
-                }
-            }
+            val (cap, fSlot) = createGlassDeck(isFront = true)
             capsule = cap
-
-            val fSlot = buildCardSlotViews(interactive = true)
             frontSlot = fSlot
             capsuleContent = fSlot.root
             artWrap = fSlot.artWrap
-
-            cap.addView(
-                fSlot.root,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
-
-            pageDots = PageDotsView(ctx).apply {
-                visibility = View.GONE
-            }
-            cap.addView(
-                pageDots,
-                FrameLayout.LayoutParams(dp(44), dp(5)).apply {
-                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                    bottomMargin = dp(2)
-                }
-            )
 
             cHost.addView(
                 cap,
                 FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, initH).apply {
                     gravity = Gravity.TOP
+                }
+            )
+
+            pageDots = PageDotsView(ctx).apply {
+                visibility = View.GONE
+                isClickable = false
+                isFocusable = false
+            }
+            cHost.addView(
+                pageDots,
+                FrameLayout.LayoutParams(dp(44), dp(5)).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    topMargin = initH - dp(7)
                 }
             )
 
