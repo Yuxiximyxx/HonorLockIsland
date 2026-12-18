@@ -751,13 +751,20 @@ private class LiquidGlassCapsuleView(
         }
     }
 
-    /** 实验模式：双胶囊均挂载同款 layerBackdrop 真液态玻璃，支持物理角色互换零瞬移 */
+    /** 实验模式：双胶囊均挂载同款原生真液态玻璃，支持物理角色互换零瞬移；按锁屏态动态切 window/in-window 采样 */
     fun refreshNativeBlur(force: Boolean = false) {
         if (width > 0 && height > 0) {
-            val sig = "${width}x$height"
-            if (!force && sig == nativeBlurSig && nativeBlurMode != 0) return
+            val wb = Island.shouldUseWindowBackdrop(context)
+            val sig = "${width}x$height:wb=$wb"
+            if (!force && ((nativeBlurMode != 0 && sig == nativeBlurSig) ||
+                    (nativeBlurMode == 0 && glassMode != 0 && sig == glassSig))) return
             nativeBlurMode = Island.applyNativeGlassBlur(context, this, height / 2)
-            if (nativeBlurMode != 0) nativeBlurSig = sig
+            if (nativeBlurMode != 0) {
+                nativeBlurSig = sig
+            } else {
+                if (force) glassSig = ""
+                applySystemGlass()
+            }
             rebuildFallbackShaders(width, height)
             invalidate()
         }
@@ -842,7 +849,8 @@ private class LiquidGlassCapsuleView(
         lastW = w
         lastH = h
         if (w > 0 && h > 0) {
-            val sig = "${w}x$h"
+            val wb = Island.shouldUseWindowBackdrop(context)
+            val sig = "${w}x$h:wb=$wb"
             if (sig != nativeBlurSig || nativeBlurMode == 0) {
                 nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
                 if (nativeBlurMode != 0) nativeBlurSig = sig
@@ -856,7 +864,8 @@ private class LiquidGlassCapsuleView(
         super.onAttachedToWindow()
         post {
             if (width > 0 && height > 0) {
-                val sig = "${width}x$height"
+                val wb = Island.shouldUseWindowBackdrop(context)
+                val sig = "${width}x$height:wb=$wb"
                 if (sig != nativeBlurSig || nativeBlurMode == 0) {
                     nativeBlurMode = Island.applyNativeGlassBlur(context, this, height / 2)
                     if (nativeBlurMode != 0) nativeBlurSig = sig
@@ -877,7 +886,8 @@ private class LiquidGlassCapsuleView(
 
     private fun applySystemGlass() {
         if (width <= 0 || height <= 0 || !isAttachedToWindow) return
-        val sig = "${width}x$height"
+        val wb = Island.shouldUseWindowBackdrop(context)
+        val sig = "${width}x$height:wb=$wb"
         if (sig == glassSig && glassMode != 0) return
         val radiusPx = height / 2f
         try {
@@ -926,7 +936,7 @@ private class LiquidGlassCapsuleView(
             call(mat, "setShapeParamEx", arrayOf(shapeCls), shape)
             val opt = Class.forName(m + "HnMaterialOpt").getConstructor().newInstance()
             call(opt, "setClearBackground", arrayOf(Boolean::class.javaPrimitiveType!!), true)
-            call(opt, "setLayerBackdrop", arrayOf(Boolean::class.javaPrimitiveType!!), true)
+            call(opt, "setLayerBackdrop", arrayOf(Boolean::class.javaPrimitiveType!!), wb)
             val mgr = Class.forName(m + "HnMaterialManager")
             mgr.getMethod(
                 "setHnMaterial", View::class.java,
@@ -978,7 +988,8 @@ private class LiquidGlassCapsuleView(
         if (w <= 0 || h <= 0) return
         if (w != lastW || h != lastH) {
             lastW = w; lastH = h
-            val sig = "${w}x$h"
+            val wb = Island.shouldUseWindowBackdrop(context)
+            val sig = "${w}x$h:wb=$wb"
             if (sig != nativeBlurSig || nativeBlurMode == 0) {
                 nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
                 if (nativeBlurMode != 0) nativeBlurSig = sig
@@ -1246,11 +1257,30 @@ private object Island {
     }
 
     /**
+     * 对齐荣耀原生 KeyguardBusinessDataProvider.isTransparentBg() / GlassEffectStrategy (kge029.c) 规则：
+     * - 音乐锁屏下背景由窗口内 MusicKeyguardContainer 绘制，必须关掉跨窗口穿透（setLayerBackdrop(false)），
+     *   才能与手电筒/相机一样实时采样当前歌曲封面模糊背景；
+     * - 普通锁屏下若为透明窗口壁纸（KeyguardWallpaper.needTransparentBackground() == true），
+     *   走 setLayerBackdrop(true) 实时采样底层锁屏壁纸，静态/景深窗内壁纸则同样走窗内采样。
+     */
+    fun shouldUseWindowBackdrop(ctx: Context): Boolean {
+        if (isInMusicKeyguardMode()) return false
+        val cl = LockIslandHook.systemUiClassLoader ?: return true
+        return try {
+            val wpCls = XposedHelpers.findClass("com.hihonor.keyguard.wallpaper.KeyguardWallpaper", cl)
+            val inst = XposedHelpers.callStaticMethod(wpCls, "getInst", ctx) ?: return true
+            XposedHelpers.callMethod(inst, "needTransparentBackground") as? Boolean ?: true
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    /**
      * 主胶囊原生玻璃下发：
-     * - 返回 2：按荣耀 MagicOS 11 ViewBlur.blurIconBackground 100% 同款液态玻璃参数自建 HnMaterial，
-     *   但 HnMaterialOpt 改走 setLayerBackdrop(true)（不走 ViewBlur 原厂的 setLayer(true) 窗口级图层模糊），
-     *   既保留手电筒/相机同款透亮暖玻璃与 EdgeLight，又彻底避免与音乐锁屏 HnMediaContainerView 下半部分
-     *   HnFlowingLightEffect.applyLayerMode 硬件层产生合成闪烁；
+     * - 返回 2：按荣耀 MagicOS 11 ViewBlur.blurIconBackground / GlassEffectStrategy 同款液态玻璃参数自建 HnMaterial，
+     *   HnMaterialOpt 动态跟随 shouldUseWindowBackdrop(ctx) 设置 setLayerBackdrop(wb)（不走 setLayer(true)），
+     *   普通锁屏采样实时锁屏壁纸、音乐锁屏实时采样 MusicKeyguardContainer 封面模糊背景，
+     *   与两侧手电筒/相机完全同源且避免音乐播控下半部分流光闪烁；
      * - 返回 1：回退 KeyguardBlurUtils.drawBlurEffect 原生 GPU 毛玻璃；
      * - 返回 0：未启用，交由 applySystemGlass() 走 HnMaterial/区域模糊回退。
      */
@@ -1263,12 +1293,13 @@ private object Island {
             } catch (_: Throwable) { false }
             if (!open) return 0
 
-            // 首选：与手电筒/相机按钮完全同参数的 HnMaterial 液态玻璃 + layerBackdrop（防音乐播控下半部分流光闪烁）
+            // 首选：与手电筒/相机按钮完全同参数的 HnMaterial 液态玻璃 + 动态 layerBackdrop（普通锁屏采壁纸，音乐锁屏采封面背景）
             try {
                 val enableGlass = try {
                     XposedHelpers.callStaticMethod(blurCls, "isEnableGlass", ctx) as? Boolean ?: false
                 } catch (_: Throwable) { false }
                 if (enableGlass && view.height > 0) {
+                    val useWindowBackdrop = shouldUseWindowBackdrop(ctx)
                     val mPkg = "com.hihonor.android.graphics.material."
                     val aPkg = mPkg + "atomiceffect."
                     try {
@@ -1327,7 +1358,7 @@ private object Island {
 
                     val opt = XposedHelpers.findClass(mPkg + "HnMaterialOpt", cl).getConstructor().newInstance()
                     try { XposedHelpers.callMethod(opt, "setClearBackground", true) } catch (_: Throwable) {}
-                    XposedHelpers.callMethod(opt, "setLayerBackdrop", true)
+                    XposedHelpers.callMethod(opt, "setLayerBackdrop", useWindowBackdrop)
 
                     val mgrCls = XposedHelpers.findClass(mPkg + "HnMaterialManager", cl)
                     mgrCls.getMethod(
@@ -1337,15 +1368,15 @@ private object Island {
                         opt.javaClass,
                     ).invoke(null, view, mat, opt)
 
-                    val gSig = "viewblur-backdrop:${view.width}x${view.height}"
+                    val gSig = "viewblur-backdrop:${view.width}x${view.height}:wb=$useWindowBackdrop"
                     if (lastLoggedGlassSig != gSig) {
                         lastLoggedGlassSig = gSig
-                        LockIslandHook.diag("glass: ViewBlur-matched layerBackdrop applied (${view.width}x${view.height})")
+                        LockIslandHook.diag("glass: ViewBlur-matched glass applied (${view.width}x${view.height}, windowBackdrop=$useWindowBackdrop)")
                     }
                     return 2
                 }
             } catch (t: Throwable) {
-                LockIslandHook.diag("glass: ViewBlur-matched layerBackdrop fallback: ${t.message}")
+                LockIslandHook.diag("glass: ViewBlur-matched glass fallback: ${t.message}")
             }
 
             // 次选：KeyguardBlurUtils.drawBlurEffect
@@ -2141,6 +2172,15 @@ private object Island {
             stack.scaleY = 1f
         }
 
+        /** 音乐锁屏下主卡切为窗口内采样，静止态暂隐下层卡片文字/图标（只留底部玻璃沿），防止下层内容透过主卡玻璃重影 */
+        private fun currentBackRestContentAlpha(): Float =
+            if (Island.isInMusicKeyguardMode()) 0f else backRestContentAlpha
+
+        private fun refreshDeckGlassBlur(force: Boolean = false) {
+            capsule?.refreshNativeBlur(force)
+            backCapsule?.refreshNativeBlur(force)
+        }
+
         private fun resetDeckRestState() {
             animatingDeckSwitch = false
             capsule?.let { cap ->
@@ -2169,7 +2209,7 @@ private object Island {
             }
             backSlot?.root?.let { bc ->
                 bc.animate().cancel()
-                bc.alpha = backRestContentAlpha
+                bc.alpha = currentBackRestContentAlpha()
                 bc.translationX = 0f
             }
         }
@@ -2259,7 +2299,14 @@ private object Island {
                     back.translationY = backRestTy() * (1f - progress)
                     back.alpha = backRestAlpha + (1f - backRestAlpha) * progress
                     backContent?.animate()?.cancel()
-                    backContent?.alpha = backRestContentAlpha + (1f - backRestContentAlpha) * progress
+                    val restContentAlpha = currentBackRestContentAlpha()
+                    val reveal = if (restContentAlpha < 0.01f) {
+                        // 音乐锁屏下静止态隐藏，手指一推动就迅速渐显，保证拉开时下层通知立刻清晰
+                        (progress * 1.85f).coerceIn(0f, 1f)
+                    } else {
+                        restContentAlpha + (1f - restContentAlpha) * progress
+                    }
+                    backContent?.alpha = reveal
                 }
                 val crossed = Math.abs(dx) >= dp(28)
                 if (crossed && !swipeDetentFired) {
@@ -2328,7 +2375,7 @@ private object Island {
                 ?.setInterpolator(easeOut)
                 ?.start()
             backSlot?.root?.animate()
-                ?.alpha(backRestContentAlpha)
+                ?.alpha(currentBackRestContentAlpha())
                 ?.setDuration(200L)
                 ?.setInterpolator(easeOut)
                 ?.start()
@@ -2443,7 +2490,7 @@ private object Island {
                         newBack.scaleY = 0.87f
                         newBack.alpha = 0f
                         newBackContent?.animate()?.cancel()
-                        newBackContent?.alpha = backRestContentAlpha
+                        newBackContent?.alpha = currentBackRestContentAlpha()
                         newBack.animate()
                             .translationY(backRestTy())
                             .scaleX(backRestScale)
@@ -2775,9 +2822,13 @@ private object Island {
                 lastSignature = ""
                 // 音乐锁屏下主动切入 NUMBER(2) 折叠态：仅留音乐播放器卡，所有非音乐通知（睡眠/微信/外卖等）统一收进底部锁屏岛
                 root?.visibility = View.GONE
+                refreshDeckGlassBlur()
                 Island.collapseStackForMusicKeyguard()
                 Island.resetStackAlgoDragProgress()
                 handler.postDelayed({
+                    Island.seedColorsFromShortcut(rightShortcut ?: leftShortcut)
+                    applyAdaptiveAppearance()
+                    refreshDeckGlassBlur()
                     Island.collapseStackForMusicKeyguard()
                     Island.resetStackAlgoDragProgress()
                     tick()
@@ -2813,6 +2864,7 @@ private object Island {
                     }
                     lastClockSuppressed = true
                 }
+                refreshDeckGlassBlur()
             }
         }
 
@@ -2844,6 +2896,9 @@ private object Island {
                     stack.visibility = View.INVISIBLE
                     weHidStack = true
                 }
+                Island.seedColorsFromShortcut(rightShortcut ?: leftShortcut)
+                applyAdaptiveAppearance()
+                refreshDeckGlassBlur()
                 lastSignature = ""
                 tick()
                 if (root?.visibility == View.VISIBLE) {
@@ -3347,7 +3402,7 @@ private object Island {
                     }
                 }
                 val slot = buildCardSlotViews(interactive = true)
-                slot.root.alpha = if (isFront) 1f else backRestContentAlpha
+                slot.root.alpha = if (isFront) 1f else currentBackRestContentAlpha()
                 applyRoleInteractivity(deck, slot, isFront)
                 deck.addView(
                     slot.root,
@@ -4381,6 +4436,12 @@ private object Island {
                 }
                 r.visibility = View.VISIBLE
                 capsuleHost?.visibility = View.VISIBLE
+                refreshDeckGlassBlur()
+                if (!swipingCard && !animatingDeckSwitch) {
+                    backSlot?.root?.let { bc ->
+                        if (bc.alpha > 0.01f) bc.alpha = 0f
+                    }
+                }
                 if (host != null && host.childCount > 0 && host.getChildAt(host.childCount - 1) !== r) {
                     r.bringToFront()
                 }
@@ -4435,6 +4496,12 @@ private object Island {
 
             r.visibility = View.VISIBLE
             capsuleHost?.visibility = View.VISIBLE
+            refreshDeckGlassBlur()
+            if (!swipingCard && !animatingDeckSwitch) {
+                backSlot?.root?.let { bc ->
+                    if (Math.abs(bc.alpha - backRestContentAlpha) > 0.01f) bc.alpha = backRestContentAlpha
+                }
+            }
             if (host != null && host.childCount > 0 && host.getChildAt(host.childCount - 1) !== r) {
                 r.bringToFront()
             }
