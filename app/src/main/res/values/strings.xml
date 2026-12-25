@@ -1,8 +1,12 @@
 <resources>
     <string name="app_name">荣耀锁屏岛</string>
-    <string name="app_subtitle">锁屏通知收纳到底部胶囊岛，音乐优先占岛，点按展开</string>
+    <string name="app_subtitle">锁屏通知收纳到底部胶囊岛，支持实况窗大卡与系统实况</string>
     <string-array name="xposedscope">
         <item>com.android.systemui</item>
         <item>com.hihonor.wallpapereditor</item>
+        <item>com.hihonor.deskclock</item>
+        <item>com.hihonor.soundrecorder</item>
+        <item>com.autonavi.minimap</item>
+        <item>com.baidu.BaiduMap</item>
     </string-array>
 </resources>

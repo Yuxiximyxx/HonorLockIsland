@@ -10,8 +10,20 @@
             <intent-filter><action android:name="android.intent.action.MAIN"/>
             <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS"/></intent-filter>
         </activity>
+
+        <receiver android:name=".LiveFeedReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="io.github.yuxiximyxx.lockisland.action.PUSH"/>
+                <action android:name="io.github.yuxiximyxx.lockisland.action.STOP"/>
+            </intent-filter>
+        </receiver>
+
+        <provider android:name=".LogBridgeProvider"
+            android:authorities="io.github.yuxiximyxx.lockisland.logbridge"
+            android:exported="false"/>
+
         <meta-data android:name="xposedmodule" android:value="true"/>
-        <meta-data android:name="xposeddescription" android:value="荣耀锁屏岛：锁屏通知收纳底部胶囊堆叠，音乐/实况优先，支持解除锁屏通知与主题编辑指纹避让。作用域 com.android.systemui、com.hihonor.wallpapereditor。"/>
+        <meta-data android:name="xposeddescription" android:value="荣耀锁屏岛：锁屏通知收纳底部胶囊堆叠，支持音乐/系统实况（手电筒/热点/免打扰/时钟/录音）/沉浸实况窗大卡/导航实况与锁屏岛双向液态展开动画，解除锁屏指纹避让。"/>
         <meta-data android:name="xposedminversion" android:value="82"/>
         <meta-data android:name="xposedscope" android:resource="@array/xposedscope"/>
     </application>
