@@ -1,9 +1,13 @@
 package io.github.yuxiximyxx.lockisland
 
+import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.KeyguardManager
 import android.app.Notification
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BlendMode
@@ -18,6 +22,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -40,6 +45,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
@@ -115,6 +121,9 @@ class LockIslandHook : IXposedHookLoadPackage {
         const val INTERACTION_CARD_RECORD_CLASS = "com.hihonor.systemui.dynamicserver.record.InteractionDynamicCardRecord"
         const val NOTIF_CARD_RECORD_CLASS = "com.hihonor.systemui.dynamicserver.record.NotificationDynamicCardRecord"
         const val WALLPAPER_EDITOR_PKG = "com.hihonor.wallpapereditor"
+        const val SOUND_RECORDER_PKG = "com.hihonor.soundrecorder"
+        const val INFO_CENTER_VIEW_CLASS = "com.hihonor.keyguard.view.widget.InfoCenterView"
+        const val MAGAZINE_DETAIL_VIEW_CLASS = "com.android.keyguard.hwlockscreen.magazine.MagazineDetailView"
         const val FINGERPRINT_MANAGER_EX_CLASS = "com.hihonor.android.hardware.fingerprint.FingerprintManagerEx"
         const val FINGERPRINT_MANAGER_CLASS = "android.hardware.fingerprint.FingerprintManager"
 
@@ -184,15 +193,45 @@ class LockIslandHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun hookSoundRecorder(lpparam: XC_LoadPackage.LoadPackageParam) {
+        diag("=== HonorLockIsland recorder amp hook v${BuildConfig.VERSION_NAME} in ${lpparam.packageName} ===")
+        try {
+            val recCbCls = XposedHelpers.findClass(
+                "com.hihonor.soundrecorder.detail.record.Recorder\$1",
+                lpparam.classLoader,
+            )
+            XposedBridge.hookAllMethods(recCbCls, "recordOfByte", object : XC_MethodHook() {
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    val buf = p.args.firstOrNull { it is ByteArray } as? ByteArray ?: return
+                    val len = (p.args.firstOrNull { it is Int } as? Int) ?: buf.size
+                    RecorderAmp.writePeak(RecorderAmp.peakFromPcmBytes(buf, len))
+                }
+            })
+            diag("rec-amp: Recorder\$1.recordOfByte hooked")
+        } catch (t: Throwable) {
+            diag("rec-amp: Recorder\$1 hook skipped: ${t.message}")
+        }
+    }
+
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName == WALLPAPER_EDITOR_PKG) {
             hookWallpaperEditor(lpparam)
             return
         }
+        if (lpparam.packageName == SOUND_RECORDER_PKG) {
+            hookSoundRecorder(lpparam)
+            return
+        }
+        if (lpparam.packageName == ImmersiveNaviAppHooks.PKG_AMAP ||
+            lpparam.packageName == ImmersiveNaviAppHooks.PKG_BAIDU
+        ) {
+            ImmersiveNaviAppHooks.hook(lpparam)
+            return
+        }
         if (lpparam.packageName != "com.android.systemui") return
         systemUiClassLoader = lpparam.classLoader
         Island.globalCfg = Config.read()
-        diag("=== HonorLockIsland v${BuildConfig.VERSION_NAME} loaded (noFpAvoid=${Island.globalCfg.disableFingerprintAvoidance}) ===")
+        diag("=== HonorLockIsland v${BuildConfig.VERSION_NAME} loaded (noFpAvoid=${Island.globalCfg.disableFingerprintAvoidance} liveWin=${Island.globalCfg.liveWindowEnabled} navi=${Island.globalCfg.immersiveNaviEnabled}) ===")
 
         // 1. 状态门控
         try {
@@ -240,6 +279,57 @@ class LockIslandHook : IXposedHookLoadPackage {
             } catch (t: Throwable) {
                 diag("probe: touch hook skipped for $targetName: ${t.message}")
             }
+        }
+
+        // 2b. 锁屏底部原生上滑防误触（屏蔽 InfoCenterView 与杂志底栏在胶囊区的误触拉起）
+        try {
+            val infoCls = XposedHelpers.findClass(INFO_CENTER_VIEW_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                infoCls, "dispatchTouchEvent", MotionEvent::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        if (Island.globalCfg.enabled && statusBarState == 1) {
+                            p.result = false
+                        }
+                    }
+                },
+            )
+            diag("probe: InfoCenterView bottom lift touch disabled")
+        } catch (t: Throwable) {
+            diag("probe: InfoCenterView hook skipped: ${t.message}")
+        }
+        try {
+            val magCls = XposedHelpers.findClass(MAGAZINE_DETAIL_VIEW_CLASS, lpparam.classLoader)
+            XposedHelpers.findAndHookMethod(
+                magCls, "dispatchTouchEvent", MotionEvent::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        if (!Island.globalCfg.enabled || statusBarState != 1) return
+                        val ev = p.args[0] as? MotionEvent ?: return
+                        val v = p.thisObject as? View ?: return
+                        val h = v.height
+                        if (h <= 0) return
+                        val liftH = (128f * v.resources.displayMetrics.density).toInt()
+                        if (ev.y >= h - liftH) {
+                            // 放行杂志控制区内部点击，仅屏蔽底部空区误触上拉
+                            val ctrl = try {
+                                XposedHelpers.getObjectField(v, "mMagazineControlView") as? View
+                            } catch (_: Throwable) { null }
+                            if (ctrl != null && ctrl.visibility == View.VISIBLE && ctrl.width > 0 && ctrl.height > 0) {
+                                val loc = IntArray(2)
+                                ctrl.getLocationOnScreen(loc)
+                                if (ev.rawX >= loc[0] && ev.rawX <= loc[0] + ctrl.width &&
+                                    ev.rawY >= loc[1] && ev.rawY <= loc[1] + ctrl.height
+                                ) return
+                            }
+                            p.result = false
+                        }
+                    }
+                },
+            )
+            diag("probe: MagazineDetailView bottom lift guard hooked")
+        } catch (t: Throwable) {
+            diag("probe: MagazineDetailView hook skipped: ${t.message}")
         }
 
         // 3. 锁屏通知区：时钟避让 + 屏下指纹避让双点拦截
@@ -684,6 +774,17 @@ private data class IslandCard(
     val notif: NotifItem? = null,
     val live: DynamicLiveItem? = null,
     val secret: Boolean = false,
+    val liveKind: LiveWindowKind? = null,
+    val customIcon: Drawable? = null,
+    val accentColor: Int = 0,
+    val externalFeed: ExternalLiveFeedItem? = null,
+    val flashlight: FlashlightInfo? = null,
+    val hotspot: HotspotUiState? = null,
+    val dnd: DndPolicyState? = null,
+    val clock: DeskClockInfo? = null,
+    val recorder: RecorderInfo? = null,
+    val nav: NavCollapsedInfo? = null,
+    val notifGroup: List<NotifItem> = emptyList(),
 )
 
 /**
@@ -1387,6 +1488,89 @@ private object Island {
         }
     }
 
+    fun applyNativeGlassBlurRounded(ctx: Context, view: View, cornerRadiusPx: Int): Int {
+        val cl = LockIslandHook.systemUiClassLoader ?: return 0
+        try {
+            val blurCls = XposedHelpers.findClass(LockIslandHook.KEYGUARD_BLUR_UTILS_CLASS, cl)
+            val open = try {
+                XposedHelpers.callStaticMethod(blurCls, "isTransparentModeOpen") as? Boolean ?: false
+            } catch (_: Throwable) { false }
+            if (!open) return 0
+            try {
+                val enableGlass = try {
+                    XposedHelpers.callStaticMethod(blurCls, "isEnableGlass", ctx) as? Boolean ?: false
+                } catch (_: Throwable) { false }
+                if (enableGlass && view.height > 0) {
+                    val useWindowBackdrop = shouldUseWindowBackdrop(ctx)
+                    val mPkg = "com.hihonor.android.graphics.material."
+                    val aPkg = mPkg + "atomiceffect."
+                    try {
+                        val viewBlurCls = XposedHelpers.findClass(LockIslandHook.VIEW_BLUR_CLASS, cl)
+                        XposedHelpers.callStaticMethod(viewBlurCls, "removeBlur", view)
+                    } catch (_: Throwable) {}
+                    val factoryCls = XposedHelpers.findClass(mPkg + "HnMaterialFactory", cl)
+                    val mat = XposedHelpers.callStaticMethod(factoryCls, "createMaterial", 2)
+                    val glassCls = XposedHelpers.findClass(aPkg + "GlassParamEx", cl)
+                    val glass = glassCls.getConstructor(
+                        Int::class.javaPrimitiveType,
+                        Float::class.javaPrimitiveType,
+                        Float::class.javaPrimitiveType,
+                    ).newInstance(0, 0f, 0.16f)
+                    XposedHelpers.callMethod(glass, "setDepth", 0.45f)
+                    XposedHelpers.callMethod(glass, "setDispersion", 0.25f)
+                    XposedHelpers.callMethod(glass, "setThickness", 5.5f)
+                    XposedHelpers.callMethod(mat, "setGlassParamEx", glass)
+
+                    val blurParamCls = XposedHelpers.findClass(aPkg + "BlurParamEx", cl)
+                    val blurParam = blurParamCls.getConstructor(
+                        Float::class.javaPrimitiveType,
+                        Float::class.javaPrimitiveType,
+                        Float::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                    ).newInstance(14f, 1.35f, 0f, 2)
+                    XposedHelpers.callMethod(blurParam, "setBrightnessParams", 0.06f, 0.06f, 0.06f, 0.06f)
+                    XposedHelpers.callMethod(
+                        blurParam,
+                        "setMultiMaskColors",
+                        intArrayOf(0x00FFFFFF, 0x00FFFFFF),
+                        arrayOf(BlendMode.SRC_OVER, BlendMode.PLUS),
+                    )
+                    XposedHelpers.callMethod(mat, "setBlurParamEx", blurParam)
+
+                    val shapeCls = XposedHelpers.findClass(aPkg + "ShapeParamEx", cl)
+                    @Suppress("UNCHECKED_CAST")
+                    val shapeEnum = XposedHelpers.findClass(aPkg + "ShapeParamEx\$Shape", cl) as Class<out Enum<*>>
+                    val shape = shapeCls.getConstructor(shapeEnum, Float::class.javaPrimitiveType)
+                        .newInstance(java.lang.Enum.valueOf(shapeEnum, "RRect"), cornerRadiusPx.toFloat())
+                    XposedHelpers.callMethod(mat, "setShapeParamEx", shape)
+
+                    val edgeCls = XposedHelpers.findClass(aPkg + "EdgeLightParamEx", cl)
+                    val edge = edgeCls.getConstructor(Int::class.javaPrimitiveType, Float::class.javaPrimitiveType)
+                        .newInstance(250, 5.5f)
+                    XposedHelpers.callMethod(edge, "setColor", 0x4DFFFFFF)
+                    XposedHelpers.callMethod(mat, "setEdgeLightParamEx", edge)
+
+                    val opt = XposedHelpers.findClass(mPkg + "HnMaterialOpt", cl).getConstructor().newInstance()
+                    try { XposedHelpers.callMethod(opt, "setClearBackground", true) } catch (_: Throwable) {}
+                    XposedHelpers.callMethod(opt, "setLayerBackdrop", useWindowBackdrop)
+
+                    val mgrCls = XposedHelpers.findClass(mPkg + "HnMaterialManager", cl)
+                    mgrCls.getMethod(
+                        "setHnMaterial",
+                        View::class.java,
+                        XposedHelpers.findClass(mPkg + "HnMaterial", cl),
+                        opt.javaClass,
+                    ).invoke(null, view, mat, opt)
+                    return 2
+                }
+            } catch (_: Throwable) {}
+            XposedHelpers.callStaticMethod(blurCls, "drawBlurEffect", ctx, view, cornerRadiusPx)
+            return 1
+        } catch (_: Throwable) {
+            return 0
+        }
+    }
+
     fun drawNativeHighlightStroke(canvas: Canvas, w: Int, h: Int, path: Path): Boolean {
         val cl = LockIslandHook.systemUiClassLoader ?: return false
         return try {
@@ -1939,6 +2123,8 @@ private object Island {
             val playBtn: ImageView,
             val playPauseVector: PlayPauseDrawable,
             var lastArtIsMusic: Boolean? = null,
+            var artTrackKey: String = "",
+            var artRotAnim: ObjectAnimator? = null,
         )
 
         private var root: FrameLayout? = null
@@ -1950,6 +2136,14 @@ private object Island {
         private var capsuleContent: LinearLayout? = null
         private var artWrap: FrameLayout? = null
         private var pageDots: PageDotsView? = null
+        private var sideBracketView: CapsuleBracketView? = null
+        private var cornerBracketView: CapsuleCornerBracketView? = null
+        private var liveWindowPanel: LiveWindowPanel? = null
+        private var livePanelMounted = false
+        private var activeLiveCardId: String? = null
+        private val naviHost: ImmersiveNaviHost by lazy { ImmersiveNaviHost(ctx) }
+        private var restartReceiverInstalled = false
+        private var lastKnownNotifKeys: Set<String> = emptySet()
         private var mountedInBottomTools = false
         private var backPreviewIndex = -1
         private var backPreviewSig = ""
@@ -2028,6 +2222,8 @@ private object Island {
 
             newFront.bringToFront()
             pageDots?.bringToFront()
+            sideBracketView?.bringToFront()
+            cornerBracketView?.bringToFront()
         }
 
         fun isSuppressingClockAvoidance(): Boolean =
@@ -2144,7 +2340,82 @@ private object Island {
                     (slot.artRing.background as? GradientDrawable)?.setStroke(ringStroke, ringColor)
                 }
                 if (cards.size > 1) renderPageDots(cards.size, activeCardIndex)
+                sideBracketView?.setDarkForeground(darkFg)
+                cornerBracketView?.setDarkForeground(darkFg)
+                refreshBracketVisibility()
             }
+        }
+
+        private fun refreshBracketVisibility() {
+            val style = cachedCfg.bracketStyle
+            val show = !expanded && liveWindowPanel?.isOpen != true
+            setVisIfChanged(sideBracketView, if (show && style == Config.BRACKET_SIDE) View.VISIBLE else View.GONE)
+            setVisIfChanged(cornerBracketView, if (show && style == Config.BRACKET_CORNER) View.VISIBLE else View.GONE)
+        }
+
+        /** 音乐封面黑胶缓慢旋转（播放转、暂停定格、切歌/切非音乐归零） */
+        private fun updateMusicArtRotation(slot: CardSlotViews, card: IslandCard) {
+            if (card.tier != CardTier.MUSIC) {
+                slot.artRotAnim?.cancel()
+                slot.artRotAnim = null
+                slot.artTrackKey = ""
+                slot.art.rotation = 0f
+                return
+            }
+            val trackKey = "${card.pkg}|${card.title}|${card.subtitle}"
+            if (slot.artTrackKey != trackKey) {
+                slot.artRotAnim?.cancel()
+                slot.artRotAnim = null
+                slot.artTrackKey = trackKey
+                slot.art.rotation = 0f
+            }
+            if (card.playing) {
+                val anim = slot.artRotAnim
+                if (anim == null) {
+                    val startRot = slot.art.rotation % 360f
+                    slot.artRotAnim = ObjectAnimator.ofFloat(slot.art, View.ROTATION, startRot, startRot + 360f).apply {
+                        duration = 18_000L
+                        repeatCount = ValueAnimator.INFINITE
+                        interpolator = LinearInterpolator()
+                        start()
+                    }
+                } else if (anim.isPaused) {
+                    anim.resume()
+                } else if (!anim.isStarted) {
+                    anim.start()
+                }
+            } else {
+                slot.artRotAnim?.pause()
+            }
+        }
+
+        private fun pauseAllArtRotation() {
+            frontSlot?.artRotAnim?.pause()
+            backSlot?.artRotAnim?.pause()
+        }
+
+        /** 新通知入岛时的轻量 Q 弹到达动效 */
+        private fun playNewNotificationPop() {
+            val host = capsuleHost ?: return
+            if (expanded || animatingCapsule || animatingDeckSwitch || swipingCard || liveWindowPanel?.isOpen == true) return
+            if (root?.visibility != View.VISIBLE) return
+            host.animate().cancel()
+            host.animate()
+                .scaleX(1.055f)
+                .scaleY(0.945f)
+                .translationY(-dpf(5f))
+                .setDuration(110L)
+                .setInterpolator(easeOut)
+                .withEndAction {
+                    host.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .translationY(0f)
+                        .setDuration(220L)
+                        .setInterpolator(jellyBounce)
+                        .start()
+                }
+                .start()
         }
 
         private fun label(text: String, size: Float, medium: Boolean = false): TextView =
@@ -2537,6 +2808,21 @@ private object Island {
 
             val action = ev.actionMasked
 
+            // 若沉浸实况窗大卡处于开启态，所有触摸优先交由大卡遮罩处理
+            liveWindowPanel?.let { lwp ->
+                if (lwp.isOpen && lwp.overlayRoot.visibility == View.VISIBLE) {
+                    val copy = MotionEvent.obtain(ev)
+                    try {
+                        lwp.overlayRoot.getLocationOnScreen(tmpLoc)
+                        copy.setLocation(ev.rawX - tmpLoc[0], ev.rawY - tmpLoc[1])
+                        lwp.overlayRoot.dispatchTouchEvent(copy)
+                    } finally {
+                        copy.recycle()
+                    }
+                    return true
+                }
+            }
+
             if (expanded) {
                 // 展开态不再响应点击空白处收起（避免误触），仅由锁屏通知下滑手势触发收起回锁屏岛
                 islandOwnsTouch = false
@@ -2661,11 +2947,339 @@ private object Island {
             return true
         }
 
+        private fun ensureLiveWindowPanel(): LiveWindowPanel? {
+            val panel = panelRoot() ?: return null
+            val existing = liveWindowPanel
+            if (existing != null && livePanelMounted && existing.overlayRoot.parent != null) {
+                return existing
+            }
+            val lwp = existing ?: LiveWindowPanel(ctx, object : LiveWindowActions {
+                override fun onDismissRequested() { closeLiveWindow() }
+                override fun onMusicPlayPause() { togglePlay() }
+                override fun onMusicPrev() {
+                    try { activeMediaCtrl?.transportControls?.skipToPrevious() } catch (_: Throwable) {}
+                }
+                override fun onMusicNext() {
+                    try { activeMediaCtrl?.transportControls?.skipToNext() } catch (_: Throwable) {}
+                }
+                override fun onMusicCoverTap() {
+                    closeLiveWindow(immediate = true)
+                    onEnteringMusicKeyguard()
+                    if (!Island.enterNativeMusicKeyguard()) onExitedMusicKeyguard()
+                }
+                override fun onOpenAppOrNotif(pkg: String) {
+                    closeLiveWindow(immediate = true)
+                    launchAppFromKeyguard(pkg)
+                }
+                override fun onFlashlightPercentChanged(percent: Int) {
+                    FlashlightSupport.setPercent(percent)
+                }
+                override fun onFlashlightTurnOff() {
+                    FlashlightSupport.turnOff()
+                    closeLiveWindow()
+                }
+                override fun onHotspotDisable() {
+                    HotspotSupport.disableHotspot(ctx)
+                    closeLiveWindow()
+                }
+                override fun onHotspotSettings() {
+                    closeLiveWindow(immediate = true)
+                    launchIntentFromKeyguard(HotspotSupport.openHotspotSettingsIntent())
+                }
+                override fun onDndToggle(toggle: DndToggle) {
+                    DndSupport.toggle(ctx, toggle)
+                    handler.postDelayed({ tick() }, 120L)
+                }
+                override fun onDndDisable() {
+                    DndSupport.disableDnd(ctx)
+                    closeLiveWindow()
+                }
+                override fun onDndSettings() {
+                    closeLiveWindow(immediate = true)
+                    launchIntentFromKeyguard(DndSupport.openDndSettingsIntent())
+                }
+                override fun onClockAction(actionHint: String) {
+                    val c = cards.firstOrNull { it.id == activeLiveCardId }
+                    val rv = c?.notif?.rowView
+                    if (rv != null && clickRowActionButton(rv, actionHint)) {
+                        if (actionHint == "close") closeLiveWindow()
+                        handler.postDelayed({ tick() }, 120L)
+                    } else {
+                        closeLiveWindow(immediate = true)
+                        launchAppFromKeyguard("com.hihonor.deskclock")
+                    }
+                }
+                override fun onRecorderAction(actionHint: String) {
+                    val c = cards.firstOrNull { it.id == activeLiveCardId }
+                    val rv = c?.notif?.rowView
+                    if (rv != null && clickRowActionButton(rv, actionHint)) {
+                        if (actionHint == "stop") closeLiveWindow()
+                        handler.postDelayed({ tick() }, 120L)
+                    } else {
+                        closeLiveWindow(immediate = true)
+                        launchAppFromKeyguard("com.hihonor.soundrecorder")
+                    }
+                }
+                override fun onApplyGlass(view: View, cornerRadiusPx: Int): Int =
+                    Island.applyNativeGlassBlurRounded(ctx, view, cornerRadiusPx)
+                override fun getBackplaneColor(): Int = Island.nativeBackplaneColor
+                override fun isDarkForeground(): Boolean = Island.isDarkForeground
+            })
+            if (lwp.overlayRoot.parent !== panel) {
+                (lwp.overlayRoot.parent as? ViewGroup)?.removeView(lwp.overlayRoot)
+                panel.addView(
+                    lwp.overlayRoot,
+                    ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+                )
+            }
+            liveWindowPanel = lwp
+            livePanelMounted = true
+            return lwp
+        }
+
+        private fun clickRowActionButton(row: View, hint: String): Boolean {
+            val targets = when (hint) {
+                "close", "stop" -> listOf("关闭", "结束", "停止", "取消", "delete", "stop", "close")
+                else -> listOf("暂停", "继续", "恢复", "开始", "pause", "resume", "play")
+            }
+            var clicked = false
+            fun walk(v: View) {
+                if (clicked) return
+                val text = ((v as? TextView)?.text?.toString() ?: "") + " " + (v.contentDescription?.toString() ?: "")
+                val low = text.lowercase()
+                if (v.isClickable && targets.any { low.contains(it) }) {
+                    v.performClick()
+                    clicked = true
+                    return
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) walk(v.getChildAt(i))
+                }
+            }
+            walk(row)
+            return clicked
+        }
+
+        private fun toLiveCardModel(card: IslandCard): LiveCardModel {
+            val kind = card.liveKind ?: when {
+                card.tier == CardTier.MUSIC -> LiveWindowKind.MUSIC
+                card.flashlight != null -> LiveWindowKind.FLASHLIGHT
+                card.hotspot != null -> LiveWindowKind.HOTSPOT
+                card.dnd != null -> LiveWindowKind.DND
+                card.clock != null -> LiveWindowKind.CLOCK
+                card.recorder != null -> LiveWindowKind.RECORDER
+                card.nav != null -> LiveWindowKind.NAVI
+                card.externalFeed?.kind == "delivery" -> LiveWindowKind.DELIVERY
+                card.title.contains("配送") || card.title.contains("骑手") || card.subtitle.contains("送达") -> LiveWindowKind.DELIVERY
+                else -> LiveWindowKind.GENERIC
+            }
+            val accent = when {
+                card.accentColor != 0 -> card.accentColor
+                card.live != null && card.live.brandColor != 0 -> card.live.brandColor
+                kind == LiveWindowKind.FLASHLIGHT -> Color.parseColor("#FFFFC542")
+                kind == LiveWindowKind.HOTSPOT -> Color.parseColor("#FF2FD47B")
+                kind == LiveWindowKind.DND -> card.dnd?.accentColor ?: Color.parseColor("#FF7E6BFF")
+                kind == LiveWindowKind.CLOCK -> Color.parseColor("#FFFF9F0A")
+                kind == LiveWindowKind.RECORDER -> Color.parseColor("#FFFF3B30")
+                kind == LiveWindowKind.NAVI -> Color.parseColor("#FF0A84FF")
+                else -> Color.parseColor("#FFFF6A00")
+            }
+            val iconDrw = card.customIcon ?: frontSlot?.art?.drawable
+            val albumBmp = if (card.media != null) extractAlbumBitmap(card.media.metadata) else null
+            val feed = card.externalFeed
+            val steps = when {
+                feed != null && feed.steps.isNotEmpty() -> feed.steps
+                kind == LiveWindowKind.DELIVERY -> listOf("已接单", "制作中", "配送中", "已送达")
+                else -> emptyList()
+            }
+            val activeStep = when {
+                feed != null -> feed.activeStep
+                card.title.contains("送达") -> 3
+                card.title.contains("配送") || card.title.contains("骑手") -> 2
+                card.title.contains("制作") || card.title.contains("出餐") -> 1
+                else -> 0
+            }
+            val badge = feed?.badge?.ifBlank { null } ?: when (kind) {
+                LiveWindowKind.FLASHLIGHT -> "照明中"
+                LiveWindowKind.HOTSPOT -> "热点"
+                LiveWindowKind.DND -> "专注"
+                LiveWindowKind.CLOCK -> if (card.clock?.isTimer == true) "倒计时" else "秒表"
+                LiveWindowKind.RECORDER -> "录音"
+                LiveWindowKind.MUSIC -> if (card.playing) "播放中" else "已暂停"
+                LiveWindowKind.NAVI -> "导航中"
+                LiveWindowKind.DELIVERY -> "配送中"
+                LiveWindowKind.GENERIC -> "实况"
+            }
+            return LiveCardModel(
+                id = card.id,
+                pkg = card.pkg,
+                kind = kind,
+                title = card.title,
+                subtitle = card.subtitle,
+                badge = badge,
+                accentColor = accent,
+                iconDrawable = iconDrw,
+                albumArt = albumBmp,
+                playing = card.playing,
+                progress = feed?.progress ?: -1f,
+                steps = steps,
+                activeStep = activeStep,
+                flashlight = card.flashlight,
+                hotspot = card.hotspot,
+                dnd = card.dnd,
+                clock = card.clock,
+                recorder = card.recorder,
+                nav = card.nav,
+            )
+        }
+
+        private fun capsuleScreenRect(): Rect {
+            val c = capsule ?: capsuleHost ?: return Rect()
+            val loc = IntArray(2)
+            c.getLocationOnScreen(loc)
+            return Rect(loc[0], loc[1], loc[0] + c.width, loc[1] + c.height)
+        }
+
+        private fun openLiveWindow(card: IslandCard) {
+            val lwp = ensureLiveWindowPanel() ?: return
+            activeLiveCardId = card.id
+            val model = toLiveCardModel(card)
+            lwp.bind(model)
+            val anchor = capsuleScreenRect()
+            capsuleHost?.animate()?.cancel()
+            capsuleHost?.animate()?.alpha(0f)?.scaleX(1.06f)?.scaleY(0.92f)?.setDuration(150L)?.start()
+            lwp.overlayRoot.bringToFront()
+            lwp.openFromCapsuleRect(anchor)
+            refreshBracketVisibility()
+
+            if (model.kind == LiveWindowKind.NAVI && cachedCfg.immersiveNaviEnabled) {
+                lwp.getNaviMapContainer()?.let { slot -> naviHost.attachTo(card.pkg, slot) }
+            } else {
+                naviHost.detach()
+            }
+            LockIslandHook.diag("liveWin: opened kind=${model.kind} id=${card.id}")
+        }
+
+        private fun closeLiveWindow(immediate: Boolean = false) {
+            naviHost.detach()
+            val lwp = liveWindowPanel
+            activeLiveCardId = null
+            if (lwp == null) return
+            if (immediate) {
+                lwp.hideImmediate()
+                capsuleHost?.alpha = 1f
+                capsuleHost?.scaleX = 1f
+                capsuleHost?.scaleY = 1f
+                refreshBracketVisibility()
+                return
+            }
+            lwp.closeToCapsuleRect(capsuleScreenRect()) {
+                capsuleHost?.animate()?.cancel()
+                capsuleHost?.animate()
+                    ?.alpha(1f)?.scaleX(1f)?.scaleY(1f)
+                    ?.setDuration(190L)?.setInterpolator(jellyBounce)?.start()
+                refreshBracketVisibility()
+            }
+        }
+
+        private fun launchIntentFromKeyguard(target: Intent) {
+            try {
+                val launch = UnlockLaunchActivity.createLaunchIntent(ctx, target)
+                ctx.startActivity(launch)
+            } catch (_: Throwable) {
+                try {
+                    target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(target)
+                } catch (_: Throwable) {}
+            }
+        }
+
+        private fun launchAppFromKeyguard(pkg: String) {
+            val launch = try { ctx.packageManager.getLaunchIntentForPackage(pkg) } catch (_: Throwable) { null }
+            if (launch != null) {
+                launchIntentFromKeyguard(launch)
+            }
+        }
+
+        /** 单应用普通通知点击直达原厂通知行（失败则回退展开原厂通知栈） */
+        private fun tryLaunchSingleAppNotificationFromCapsule(card: IslandCard): Boolean {
+            val item = card.notif ?: return false
+            try {
+                val row = item.rowView
+                if (row != null && row.isAttachedToWindow) {
+                    LockIslandHook.diag("tap: single-app capsule -> native notification click pkg=${card.pkg}")
+                    row.performClick()
+                    return true
+                }
+            } catch (_: Throwable) {}
+            try {
+                val pi = item.sbn.notification.contentIntent
+                if (pi != null) {
+                    pi.send()
+                    return true
+                }
+            } catch (_: Throwable) {}
+            return false
+        }
+
+        /** 胶囊主区域点按分流：实况/音乐中区 -> 沉浸大卡；单应用普通通知 -> 直达；聚合多通知 -> 双向液态展开原厂栈 */
+        private fun handleCapsulePrimaryTap() {
+            val cur = cards.getOrNull(activeCardIndex)
+            if (cur == null) {
+                animateExpandToNative()
+                return
+            }
+            val inMk = Island.isInMusicKeyguardMode()
+            if (cachedCfg.liveWindowEnabled && !inMk &&
+                (cur.tier == CardTier.LIVE || cur.tier == CardTier.MUSIC)
+            ) {
+                openLiveWindow(cur)
+                return
+            }
+            if (!inMk && cur.tier == CardTier.NORMAL && cur.notifGroup.size <= 1 && cur.notif != null) {
+                if (tryLaunchSingleAppNotificationFromCapsule(cur)) return
+            }
+            LockIslandHook.diag("tap: capsule -> expand native notifications")
+            animateExpandToNative()
+        }
+
+        /** 收集通知栈内当前可见的通知/媒体/实况子卡，用于双向错峰液态过渡动画 */
+        private fun collectVisibleStackRows(): List<View> {
+            val out = ArrayList<View>(8)
+            for (i in 0 until stack.childCount) {
+                val c = stack.getChildAt(i)
+                if (c.visibility == View.VISIBLE && c.height > 0) {
+                    val n = c.javaClass.name
+                    if (n.contains("NotificationRow") || n.contains("ExpandableNotification") ||
+                        n.contains("MediaContainer") || n == LockIslandHook.DYNAMIC_CARD_VIEW_CLASS
+                    ) {
+                        out.add(c)
+                    }
+                }
+            }
+            out.sortBy { it.y }
+            return out
+        }
+
+        private fun clearStackRowsAnimProps(rows: List<View>) {
+            for (v in rows) {
+                v.animate().cancel()
+                v.translationY = 0f
+                v.scaleX = 1f
+                v.scaleY = 1f
+                v.alpha = 1f
+            }
+        }
+
+        /** 锁屏岛胶囊 → 展开原厂通知栈：液态锚点向上舒展 + 原厂通知自下而上逐卡错峰弹入 */
         private fun animateExpandToNative() {
+            closeLiveWindow(immediate = true)
             val fromMusicKeyguard = Island.isInMusicKeyguardMode()
             expanded = true
             shouldHideStack = false
             animatingCollapse = false
+            refreshBracketVisibility()
+
             val r = root
             val host = capsuleHost
             if (host != null && r != null && r.visibility == View.VISIBLE) {
@@ -2673,11 +3287,11 @@ private object Island {
                 host.animate().cancel()
                 host.animate()
                     .alpha(0f)
-                    .scaleX(1.14f)
-                    .scaleY(0.88f)
-                    .translationY(-dpf(22f))
-                    .setDuration(170L)
-                    .setInterpolator(easeInOut)
+                    .scaleX(1.18f)
+                    .scaleY(0.90f)
+                    .translationY(-dpf(34f))
+                    .setDuration(190L)
+                    .setInterpolator(easeOut)
                     .withEndAction {
                         animatingCapsule = false
                         if (expanded) {
@@ -2714,41 +3328,81 @@ private object Island {
             stack.animate().cancel()
             weHidStack = false
             stack.visibility = View.VISIBLE
+            val rows = collectVisibleStackRows()
+            val leadShift = dpf(54f)
             stack.alpha = 0f
-            stack.translationY = dpf(44f)
-            stack.scaleX = 0.95f
-            stack.scaleY = 0.95f
+            stack.translationY = leadShift
+            stack.scaleX = 0.93f
+            stack.scaleY = 0.94f
             stack.animate()
                 .alpha(1f)
                 .translationY(0f)
                 .scaleX(1f)
                 .scaleY(1f)
-                .setDuration(260L)
+                .setDuration(300L)
                 .setInterpolator(easeOut)
-                .withEndAction { resetStackAnimProps() }
+                .withEndAction {
+                    resetStackAnimProps()
+                    clearStackRowsAnimProps(rows)
+                }
                 .start()
+
+            // 子卡错峰自底部领衔弹入（最靠近锁屏岛的底卡先行，上方卡片错峰 20ms 舒展）
+            val maxAnimRows = rows.size.coerceAtMost(6)
+            for (idx in 0 until maxAnimRows) {
+                val row = rows[rows.size - 1 - idx]
+                row.animate().cancel()
+                row.alpha = 0f
+                row.translationY = dpf(24f + idx * 6f)
+                row.scaleX = 0.95f
+                row.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .scaleX(1f)
+                    .setStartDelay(idx * 20L)
+                    .setDuration(255L)
+                    .setInterpolator(easeOut)
+                    .start()
+            }
 
             updateClockAvoidanceState(false, animate = true)
             lastSignature = ""
-            LockIslandHook.diag("anim: expand -> native stack")
+            LockIslandHook.diag("anim: liquid anchor expand -> native stack (rows=${rows.size})")
         }
 
+        /** 原厂通知栈 → 收拢回锁屏岛：双向镜像收敛 + 底部胶囊弹性接住 */
         private fun animateCollapseToIsland(resetAlgoProgressAfter: Boolean = false) {
+            closeLiveWindow(immediate = true)
             expanded = false
             shouldHideStack = cachedCfg.hideOriginal
 
             if (shouldHideStack && stack.visibility == View.VISIBLE) {
                 animatingCollapse = true
+                val rows = collectVisibleStackRows()
+                val maxAnimRows = rows.size.coerceAtMost(6)
+                for (idx in 0 until maxAnimRows) {
+                    val row = rows[idx]
+                    row.animate().cancel()
+                    row.animate()
+                        .alpha(0f)
+                        .translationY(dpf(32f + (maxAnimRows - idx) * 4f))
+                        .scaleX(0.93f)
+                        .setStartDelay(idx * 14L)
+                        .setDuration(190L)
+                        .setInterpolator(easeInOut)
+                        .start()
+                }
                 stack.animate().cancel()
                 stack.animate()
                     .alpha(0f)
-                    .translationY(dpf(36f))
-                    .scaleX(0.95f)
-                    .scaleY(0.95f)
-                    .setDuration(190L)
+                    .translationY(dpf(48f))
+                    .scaleX(0.92f)
+                    .scaleY(0.92f)
+                    .setDuration(215L)
                     .setInterpolator(easeInOut)
                     .withEndAction {
                         animatingCollapse = false
+                        clearStackRowsAnimProps(rows)
                         if (shouldHideStack && !expanded && isNormalKeyguardLocked()) {
                             stack.visibility = View.INVISIBLE
                             weHidStack = true
@@ -2764,10 +3418,10 @@ private object Island {
             }
 
             updateClockAvoidanceState(shouldHideStack, animate = true)
-            animateCapsuleIn(fromOffsetY = -dpf(16f), durationMs = 250L)
+            animateCapsuleIn(fromOffsetY = -dpf(20f), durationMs = 285L)
             lastSignature = ""
             tick()
-            LockIslandHook.diag("anim: collapse -> island")
+            LockIslandHook.diag("anim: liquid mirror collapse -> island")
         }
 
         private fun animateCapsuleIn(fromOffsetY: Float, durationMs: Long) {
@@ -2776,11 +3430,12 @@ private object Island {
             r.visibility = View.VISIBLE
             host.visibility = View.VISIBLE
             resetDeckRestState()
+            refreshBracketVisibility()
             animatingCapsule = true
             host.animate().cancel()
             host.alpha = 0f
-            host.scaleX = 1.10f
-            host.scaleY = 0.88f
+            host.scaleX = 1.14f
+            host.scaleY = 0.86f
             host.translationY = fromOffsetY
             host.animate()
                 .alpha(1f)
@@ -2788,7 +3443,7 @@ private object Island {
                 .scaleY(1f)
                 .translationY(0f)
                 .setDuration(durationMs)
-                .setInterpolator(easeOut)
+                .setInterpolator(jellyBounce)
                 .withEndAction {
                     animatingCapsule = false
                     resetCapsuleAnimProps()
@@ -2955,6 +3610,8 @@ private object Island {
         }
 
         private fun exitIslandImmediate() {
+            closeLiveWindow(immediate = true)
+            pauseAllArtRotation()
             shouldHideStack = false
             animatingCollapse = false
             animatingCapsule = false
@@ -2972,7 +3629,36 @@ private object Island {
             updateClockAvoidanceState(false, animate = false)
         }
 
+        private fun installRestartSystemUiReceiver() {
+            if (restartReceiverInstalled) return
+            restartReceiverInstalled = true
+            try {
+                val r = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent?) {
+                        if (intent?.action == MaintenanceTools.ACTION_RESTART_SYSTEMUI) {
+                            LockIslandHook.diag("maint: ACTION_RESTART_SYSTEMUI received -> restarting SystemUI")
+                            handler.postDelayed({ android.os.Process.killProcess(android.os.Process.myPid()) }, 120L)
+                        }
+                    }
+                }
+                ctx.applicationContext.registerReceiver(
+                    r,
+                    IntentFilter(MaintenanceTools.ACTION_RESTART_SYSTEMUI),
+                    Context.RECEIVER_EXPORTED,
+                )
+            } catch (t: Throwable) {
+                LockIslandHook.diag("maint: restart receiver skipped: ${t.message}")
+            }
+        }
+
         fun start() {
+            installRestartSystemUiReceiver()
+            FlashlightSupport.ensureStarted(ctx) {
+                handler.post {
+                    lastSignature = ""
+                    try { tick() } catch (_: Throwable) {}
+                }
+            }
             try {
                 stack.viewTreeObserver.addOnPreDrawListener {
                     try {
@@ -3118,6 +3804,14 @@ private object Island {
             (pageDots?.layoutParams as? FrameLayout.LayoutParams)?.let { dLp ->
                 dLp.topMargin = (btnH - dp(7)).coerceAtLeast(0)
                 pageDots?.layoutParams = dLp
+            }
+            (sideBracketView?.layoutParams as? FrameLayout.LayoutParams)?.let { sLp ->
+                sLp.height = btnH
+                sideBracketView?.layoutParams = sLp
+            }
+            (cornerBracketView?.layoutParams as? FrameLayout.LayoutParams)?.let { cLp ->
+                cLp.height = btnH
+                cornerBracketView?.layoutParams = cLp
             }
             Island.seedColorsFromShortcut(rightShortcut ?: leftShortcut)
             applyAdaptiveAppearance()
@@ -3397,8 +4091,7 @@ private object Island {
                     setOnClickListener {
                         if (!isFrontRole) return@setOnClickListener
                         haptic(HapticFeedbackConstants.CONTEXT_CLICK)
-                        LockIslandHook.diag("tap: capsule -> expand native notifications")
-                        animateExpandToNative()
+                        handleCapsulePrimaryTap()
                     }
                 }
                 val slot = buildCardSlotViews(interactive = true)
@@ -3454,6 +4147,29 @@ private object Island {
                 FrameLayout.LayoutParams(dp(44), dp(5)).apply {
                     gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                     topMargin = initH - dp(7)
+                }
+            )
+
+            sideBracketView = CapsuleBracketView(ctx).apply {
+                visibility = View.GONE
+                isClickable = false
+                isFocusable = false
+            }
+            cHost.addView(
+                sideBracketView,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, initH).apply {
+                    gravity = Gravity.TOP
+                }
+            )
+            cornerBracketView = CapsuleCornerBracketView(ctx).apply {
+                visibility = View.GONE
+                isClickable = false
+                isFocusable = false
+            }
+            cHost.addView(
+                cornerBracketView,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, initH).apply {
+                    gravity = Gravity.TOP
                 }
             )
 
@@ -4235,10 +4951,104 @@ private object Island {
                 )
             }
 
-            // 先入队荣耀自研 DynamicCardView 实况通知（外卖/打车/航班等），并记录对应 sbnKey 防重复
+            // 1. 内置系统级实况卡：手电筒 / 个人热点 / 免打扰 / 外部实况通道
+            if (FlashlightSupport.isOn()) {
+                val fi = FlashlightSupport.currentInfo()
+                liveCards.add(
+                    IslandCard(
+                        id = "sys:flashlight",
+                        tier = CardTier.LIVE,
+                        pkg = "com.android.systemui",
+                        title = "手电筒已开启",
+                        subtitle = if (fi.adjustable) "亮度 ${fi.percent}% · 点按调节" else "正在照明 · 点按关闭",
+                        postTime = Long.MAX_VALUE - 10L,
+                        liveKind = LiveWindowKind.FLASHLIGHT,
+                        customIcon = FlashlightGlyphDrawable(),
+                        accentColor = Color.parseColor("#FFFFC542"),
+                        flashlight = fi,
+                    )
+                )
+            }
+
+            val hotspotNotif = notifs.firstOrNull { n ->
+                val txt = "${n.title} ${n.text}"
+                txt.contains("个人热点") || txt.contains("热点网络共享") || txt.contains("移动网络共享")
+            }
+            val hsState = HotspotSupport.observe(
+                ctx,
+                notifText = hotspotNotif?.let { "${it.title} ${it.text}" } ?: "",
+                notifPresent = hotspotNotif != null,
+            )
+            if (hsState.active) {
+                liveCards.add(
+                    IslandCard(
+                        id = "sys:hotspot",
+                        tier = CardTier.LIVE,
+                        pkg = hotspotNotif?.sbn?.packageName ?: "com.android.systemui",
+                        title = "个人热点",
+                        subtitle = hsState.detail,
+                        postTime = Long.MAX_VALUE - 20L,
+                        notif = hotspotNotif,
+                        liveKind = LiveWindowKind.HOTSPOT,
+                        customIcon = HotspotGlyphDrawable(),
+                        accentColor = Color.parseColor("#FF2FD47B"),
+                        hotspot = hsState,
+                    )
+                )
+            }
+
+            val dndNotif = notifs.firstOrNull { n ->
+                n.sbn.tag?.contains("zenmode") == true ||
+                    n.title.contains("免打扰") || n.title.contains("睡眠") ||
+                    n.text.contains("已开启“睡眠”") || n.text.contains("勿扰")
+            }
+            val dndState = DndSupport.read(ctx, notifScenarioHint = dndNotif?.title ?: "")
+            if (dndState.active) {
+                liveCards.add(
+                    IslandCard(
+                        id = "sys:dnd",
+                        tier = CardTier.LIVE,
+                        pkg = dndNotif?.sbn?.packageName ?: "android",
+                        title = dndState.scenario,
+                        subtitle = "专注模式已开启 · 点按管理",
+                        postTime = Long.MAX_VALUE - 30L,
+                        notif = dndNotif,
+                        liveKind = LiveWindowKind.DND,
+                        customIcon = DndMoonGlyphDrawable(dndState.accentColor),
+                        accentColor = dndState.accentColor,
+                        dnd = dndState,
+                    )
+                )
+            }
+
+            LiveFeed.readActive()?.let { feed ->
+                liveCards.add(
+                    IslandCard(
+                        id = "feed:${feed.id}",
+                        tier = CardTier.LIVE,
+                        pkg = feed.pkg,
+                        title = feed.title,
+                        subtitle = feed.subtitle,
+                        postTime = feed.updatedAt,
+                        liveKind = when (feed.kind) {
+                            "delivery" -> LiveWindowKind.DELIVERY
+                            "nav" -> LiveWindowKind.NAVI
+                            else -> LiveWindowKind.GENERIC
+                        },
+                        accentColor = feed.accentColor,
+                        externalFeed = feed,
+                    )
+                )
+            }
+
+            // 2. 荣耀自研 DynamicCardView 实况通知（外卖/打车/航班/导航等），并记录对应 sbnKey 防重复
             val dynamicSbnKeys = HashSet<String>()
+            hotspotNotif?.sbn?.key?.let { dynamicSbnKeys.add(it) }
+            dndNotif?.sbn?.key?.let { dynamicSbnKeys.add(it) }
             for (live in dynamicLives) {
                 live.backingSbnKey?.let { dynamicSbnKeys.add(it) }
+                val isNav = NavTextParser.looksLikeNavTexts(live.pkg, listOf(live.title, live.subtitle))
+                val navInfo = if (isNav) NavTextParser.parse(live.title, live.subtitle) else null
                 liveCards.add(
                     IslandCard(
                         id = "live:${live.key}",
@@ -4248,11 +5058,14 @@ private object Island {
                         subtitle = live.subtitle,
                         postTime = live.postTime,
                         live = live,
+                        liveKind = if (isNav) LiveWindowKind.NAVI else null,
+                        nav = navInfo,
                     )
                 )
             }
 
             val mediaPkg = if (hasMedia) m?.packageName else null
+            val rawNormals = mutableListOf<IslandCard>()
             for (item in notifs) {
                 if (item.sbn.key in dynamicSbnKeys) continue
                 if (mediaPkg != null && item.sbn.packageName == mediaPkg && item.isMediaTransport()) {
@@ -4267,22 +5080,88 @@ private object Island {
                 val title = if (secret) appLabel(item.sbn.packageName)
                 else item.title.ifEmpty { appLabel(item.sbn.packageName) }
                 val sub = if (secret) "通知内容已隐藏" else item.text
-                val isLive = item.isLiveNotification()
+
+                // 识别荣耀时钟 / 录音机 / 地图导航实况通知
+                val clockInfo = if (!secret && DeskClockText.isDeskClockPkg(item.sbn.packageName)) {
+                    DeskClockText.parse(title, sub)
+                } else null
+                val recInfo = if (!secret && RecorderSupport.isRecorderPkg(item.sbn.packageName)) {
+                    RecorderSupport.parse(title, sub, item.rowView)
+                } else null
+                val navInfo = if (!secret && NavTextParser.looksLikeNavTexts(item.sbn.packageName, listOf(title, sub))) {
+                    NavTextParser.parse(title, sub)
+                } else null
+
+                val isLive = clockInfo != null || recInfo != null || navInfo != null || item.isLiveNotification()
                 val card = IslandCard(
                     id = "notif:${item.sbn.key}",
                     tier = if (isLive) CardTier.LIVE else CardTier.NORMAL,
                     pkg = item.sbn.packageName,
-                    title = title,
-                    subtitle = sub,
+                    title = when {
+                        clockInfo != null -> clockInfo.displayTime
+                        recInfo != null -> "${recInfo.statusText} ${recInfo.displayTime}"
+                        else -> title
+                    },
+                    subtitle = when {
+                        clockInfo != null -> clockInfo.label
+                        recInfo != null -> "点按展开实时声波与控制"
+                        else -> sub
+                    },
                     postTime = item.sbn.postTime,
                     notif = item,
                     secret = secret,
+                    liveKind = when {
+                        clockInfo != null -> LiveWindowKind.CLOCK
+                        recInfo != null -> LiveWindowKind.RECORDER
+                        navInfo != null -> LiveWindowKind.NAVI
+                        isLive -> LiveWindowKind.GENERIC
+                        else -> null
+                    },
+                    customIcon = when {
+                        clockInfo != null -> ClockGlyphDrawable()
+                        recInfo != null -> RecorderGlyphDrawable()
+                        else -> null
+                    },
+                    accentColor = when {
+                        clockInfo != null -> Color.parseColor("#FFFF9F0A")
+                        recInfo != null -> Color.parseColor("#FFFF3B30")
+                        navInfo != null -> Color.parseColor("#FF0A84FF")
+                        else -> 0
+                    },
+                    clock = clockInfo,
+                    recorder = recInfo,
+                    nav = navInfo,
                 )
-                if (isLive) liveCards.add(card) else normalCards.add(card)
+                if (isLive) liveCards.add(card) else rawNormals.add(card)
             }
 
             liveCards.sortByDescending { it.postTime }
-            normalCards.sortByDescending { it.postTime }
+            rawNormals.sortByDescending { it.postTime }
+
+            // 3. 普通通知智能聚合：超过 1 条时收口为「N 条通知」堆叠图标卡，保持锁屏岛清爽
+            if (rawNormals.size > 1) {
+                val lead = rawNormals.first()
+                val groupItems = rawNormals.mapNotNull { it.notif }
+                val stackIcons = groupItems.mapNotNull { ni ->
+                    try { ctx.packageManager.getApplicationIcon(ni.sbn.packageName) } catch (_: Throwable) { null }
+                }.distinctBy { it.constantState }.take(3)
+                normalCards.add(
+                    IslandCard(
+                        id = "notifstack:${rawNormals.size}:${lead.id}",
+                        tier = CardTier.NORMAL,
+                        pkg = lead.pkg,
+                        title = "${rawNormals.size} 条通知",
+                        subtitle = if (lead.secret) "${appLabel(lead.pkg)} 等新消息" else "${lead.title} · ${lead.subtitle}".trimEnd(' ', '·'),
+                        postTime = lead.postTime,
+                        notif = lead.notif,
+                        secret = lead.secret,
+                        customIcon = if (stackIcons.isNotEmpty()) NotificationStackDrawable(stackIcons) else null,
+                        notifGroup = groupItems,
+                    )
+                )
+            } else {
+                normalCards.addAll(rawNormals)
+            }
             return musicCards + liveCards + normalCards
         }
 
@@ -4313,6 +5192,7 @@ private object Island {
                 if (slot.sub.text?.toString() != card.subtitle) slot.sub.text = card.subtitle
                 setVisIfChanged(slot.sub, if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE)
                 bindMusicArtwork(slot.art, card.media, updateAccent = isFront)
+                updateMusicArtRotation(slot, card)
                 setVisIfChanged(slot.playBtn, View.VISIBLE)
                 bindPlayPauseIcon(slot.playBtn, slot.playPauseVector, card.playing)
                 setVisIfChanged(slot.badge, View.GONE)
@@ -4322,13 +5202,22 @@ private object Island {
                     activeMediaCtrl = null
                 }
                 applyArtStyle(slot, isMusic = false)
+                updateMusicArtRotation(slot, card)
                 setVisIfChanged(slot.liveDot, if (card.tier == CardTier.LIVE) View.VISIBLE else View.GONE)
                 if (slot.title.text?.toString() != card.title) slot.title.text = card.title
                 if (slot.sub.text?.toString() != card.subtitle) slot.sub.text = card.subtitle
                 setVisIfChanged(slot.sub, if (card.subtitle.isEmpty()) View.GONE else View.VISIBLE)
                 val live = card.live
                 val notif = card.notif
+                val customDrw = card.customIcon
                 when {
+                    customDrw != null -> {
+                        slot.art.setPadding(0, 0, 0, 0)
+                        slot.art.background = null
+                        slot.art.setImageDrawable(customDrw)
+                        slot.art.visibility = View.VISIBLE
+                        if (isFront && card.accentColor != 0) capsule?.setAccentColor(card.accentColor)
+                    }
                     live != null -> bindLiveIcon(slot.art, live, updateAccent = isFront)
                     notif != null -> bindNotificationIcon(slot.art, notif, updateAccent = isFront)
                     else -> setAppIcon(slot.art, card.pkg, updateAccent = isFront)
@@ -4407,6 +5296,24 @@ private object Island {
             val priv = hideContent()
 
             val allCards = buildPriorityCards(notifs, dynamicLives, m, hasMedia, playing, priv)
+
+            // 同步已打开的沉浸实况大卡（实时刷新数值/声波/速率；若对应实况已结束则自动优雅收回）
+            val openLiveId = activeLiveCardId
+            val lwp = liveWindowPanel
+            if (openLiveId != null && lwp != null && lwp.isOpen) {
+                val updatedLive = allCards.firstOrNull { it.id == openLiveId }
+                if (updatedLive == null || !cfg.liveWindowEnabled || inMusicKeyguard) {
+                    closeLiveWindow()
+                } else {
+                    lwp.bind(toLiveCardModel(updatedLive))
+                }
+            }
+
+            // 检测新通知到达，触发轻量 Q 弹到达动效
+            val curNotifKeys = notifs.map { it.sbn.key }.toSet()
+            val hasBrandNewNotif = lastKnownNotifKeys.isNotEmpty() && curNotifKeys.any { it !in lastKnownNotifKeys }
+            lastKnownNotifKeys = curNotifKeys
+            refreshBracketVisibility()
 
             // 音乐锁屏下：强制通知栈停留在 NUMBER(2) 折叠态，底部锁屏岛取代原厂卡片与「● N 个通知」，仅展示非音乐通知
             if (inMusicKeyguard) {
@@ -4535,6 +5442,7 @@ private object Island {
             lastSignature = sig
 
             renderCurrentCard()
+            if (hasBrandNewNotif) playNewNotificationPop()
         }
 
         private fun setAppIcon(iv: ImageView?, pkg: String, updateAccent: Boolean = true) {
