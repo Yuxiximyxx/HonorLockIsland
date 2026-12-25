@@ -51,8 +51,8 @@ object DndSupport {
             if (!active) {
                 return DndPolicyState(false, "免打扰", accentColor("免打扰"), true, true, false)
             }
-            val policy = try {
-                nm.consolidatedNotificationPolicy ?: nm.notificationPolicy
+            val policy: NotificationManager.Policy? = try {
+                nm.consolidatedNotificationPolicy
             } catch (_: Throwable) {
                 try { nm.notificationPolicy } catch (_: Throwable) { null }
             }

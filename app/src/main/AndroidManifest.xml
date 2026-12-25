@@ -11,6 +11,11 @@
             <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS"/></intent-filter>
         </activity>
 
+        <activity android:name=".UnlockLaunchActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+
         <receiver android:name=".LiveFeedReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="io.github.yuxiximyxx.lockisland.action.PUSH"/>
