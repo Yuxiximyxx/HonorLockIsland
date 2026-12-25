@@ -4,7 +4,8 @@
     <string-array name="xposedscope">
         <item>com.android.systemui</item>
         <item>com.hihonor.wallpapereditor</item>
-        <item>com.hihonor.deskclock</item>
+        <!-- 时钟实况只解析通知文案、无进程内 hook，不进作用域；
+             录音机需 hook 振幅回调，高德/百度为沉浸导航（默认关） -->
         <item>com.hihonor.soundrecorder</item>
         <item>com.autonavi.minimap</item>
         <item>com.baidu.BaiduMap</item>

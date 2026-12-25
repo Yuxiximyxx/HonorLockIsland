@@ -200,8 +200,19 @@ class LockIslandHook : IXposedHookLoadPackage {
                 "com.hihonor.soundrecorder.detail.record.Recorder\$1",
                 lpparam.classLoader,
             )
+            // 开关门控（审查修 v0.7.0）：锁屏岛/实况窗关时不写振幅文件；
+            // 配置 2 秒缓存现读，录音回调高频不逐帧读文件
+            var ampGate = false
+            var ampGateAt = 0L
             XposedBridge.hookAllMethods(recCbCls, "recordOfByte", object : XC_MethodHook() {
                 override fun afterHookedMethod(p: MethodHookParam) {
+                    val now = System.currentTimeMillis()
+                    if (now - ampGateAt > 2000L) {
+                        ampGateAt = now
+                        val c = Config.read()
+                        ampGate = c.enabled && c.liveWindowEnabled
+                    }
+                    if (!ampGate) return
                     val buf = p.args.firstOrNull { it is ByteArray } as? ByteArray ?: return
                     val len = (p.args.firstOrNull { it is Int } as? Int) ?: buf.size
                     RecorderAmp.writePeak(RecorderAmp.peakFromPcmBytes(buf, len))
@@ -3657,9 +3668,13 @@ private object Island {
                         }
                     }
                 }
+                // 签名权限门控：只有本模块（同签名）能触发重启，
+                // 防任意应用发广播杀 SystemUI（审查修 v0.7.0）
                 ctx.applicationContext.registerReceiver(
                     r,
                     IntentFilter(MaintenanceTools.ACTION_RESTART_SYSTEMUI),
+                    MaintenanceTools.PERMISSION_RESTART,
+                    null,
                     Context.RECEIVER_EXPORTED,
                 )
             } catch (t: Throwable) {

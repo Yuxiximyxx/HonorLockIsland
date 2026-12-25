@@ -15,8 +15,12 @@ import java.util.Locale
 
 /**
  * 维护与诊断工具（一键重启 SystemUI + 一键导出分享诊断日志快照）：
- * - SystemUI 侧注册 ACTION_RESTART_SYSTEMUI 广播接收器，触发时自我温和退出让系统拉起刷新作用域；
- *   若模块尚未载入，则设置页回退使用 su -c "pkill -f com.android.systemui"。
+ * - SystemUI 侧注册 ACTION_RESTART_SYSTEMUI 广播接收器（签名权限
+ *   [PERMISSION_RESTART] 门控，只有本模块能触发），触发时自我
+ *   温和退出让系统拉起刷新作用域。审查修（v0.7.0）：删去原
+ *   「发广播后 350ms 无条件 su killall」兜底——广播已生效时它
+ *   会二次杀 SystemUI 并弹 root 授权；模块未载入时请手动强停
+ *   系统界面或在 LSPosed 里关开作用域。
  * - 导出日志把 Download/lockisland_probe.log 与当前配置快照汇总写入 Download/HonorLockIsland/，并返回可分享 Uri。
  */
 data class LogExportResult(
@@ -28,21 +32,16 @@ data class LogExportResult(
 
 object MaintenanceTools {
     const val ACTION_RESTART_SYSTEMUI = "io.github.yuxiximyxx.lockisland.action.RESTART_SYSTEMUI"
+    const val PERMISSION_RESTART = "io.github.yuxiximyxx.lockisland.permission.RESTART_SYSTEMUI"
     private val PROBE_LOG = File("/sdcard/Download/lockisland_probe.log")
 
     fun requestRestartSystemUi(ctx: Context): String {
         return try {
-            // 先发广播通知已注入的 SystemUI 自我重启（无需 Root）
+            // 发广播通知已注入的 SystemUI 自我重启（无需 Root）；
+            // 接收侧以签名权限门控，本应用已声明 uses-permission
             val intent = Intent(ACTION_RESTART_SYSTEMUI).setPackage("com.android.systemui")
             ctx.sendBroadcast(intent)
-            // 同时尝试 Root 兜底（防止模块首次启用尚未进入 SystemUI）
-            Thread {
-                try {
-                    Thread.sleep(350L)
-                    Runtime.getRuntime().exec(arrayOf("su", "-c", "killall com.android.systemui || pkill -f com.android.systemui"))
-                } catch (_: Throwable) {}
-            }.start()
-            "已发送重启指令，系统界面稍候自动恢复"
+            "已发送重启指令，系统界面稍候自动恢复（若无反应，说明模块未载入，请手动强停系统界面）"
         } catch (t: Throwable) {
             "重启触发失败：${t.message}"
         }

@@ -213,7 +213,7 @@ private fun SettingsScreen() {
             Card {
                 BasicComponent(
                     title = "重启系统界面",
-                    summary = "直接重启 SystemUI 刷新模块作用域，无需软重启（未载入时自动尝试 Root）",
+                    summary = "直接重启 SystemUI 刷新模块作用域，无需软重启（模块未载入时请手动强停系统界面）",
                     onClick = {
                         val msg = MaintenanceTools.requestRestartSystemUi(context)
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -253,7 +253,7 @@ private fun SettingsScreen() {
                     Text("荣耀锁屏岛 v${BuildConfig.VERSION_NAME}", fontSize = 15.sp, fontWeight = FontWeight.Medium)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "纯 Kotlin 实现（无外部 .so 依赖），核心作用域 com.android.systemui、com.hihonor.wallpapereditor；按需勾选时钟/录音机/高德/百度以解锁对应实况。实况窗设计致谢华为 Live View Kit 与社区改进。",
+                        "纯 Kotlin 实现（无外部 .so 依赖），核心作用域 com.android.systemui、com.hihonor.wallpapereditor；录音波形需勾选录音机，沉浸导航需勾选高德/百度；时钟实况只解析通知、无需勾选。实况窗设计致谢华为 Live View Kit 与社区改进。",
                         fontSize = 13.sp,
                     )
                 }

@@ -56,6 +56,8 @@ jobs:
           name: HonorLockIsland ${{ env.VER }}
           body: |
             ## HonorLockIsland ${{ env.VER }}
-            Antigravity 分支合入：锁屏岛完整交互、实况接入、音乐锁屏接管、指纹避让解除。
-            作用域：com.android.systemui、com.hihonor.wallpapereditor。未真机验证。
+            Antigravity 分支合入（v0.7.0）：锁屏沉浸实况窗大卡（点按实况/音乐胶囊水滴展开）、系统实况（手电筒调光/个人热点速率/免打扰/时钟倒计时/录音波形）、高德/百度沉浸导航（默认关）、外部实况通道、普通通知聚合卡、胶囊↔原厂通知栈双向液态展开、胶囊边角装饰框。
+            审查修：重启 SystemUI 广播加签名权限门控并删无条件 su 兜底；删百度桥死接收器；解锁中转页修组件包名并校验目标；录音振幅 hook 加开关门控；时钟无进程 hook 不进作用域。
+            作用域：com.android.systemui、com.hihonor.wallpapereditor、com.hihonor.soundrecorder（录音波形）、com.autonavi.minimap / com.baidu.BaiduMap（沉浸导航，默认关，按需勾选）。
+            未真机验证。
           files: dist/*.apk

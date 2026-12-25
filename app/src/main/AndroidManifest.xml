@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 重启 SystemUI 广播的签名权限：SystemUI 侧接收器以此
+         门控，只有本模块（同签名）能触发，防任意应用杀 SystemUI -->
+    <permission android:name="io.github.yuxiximyxx.lockisland.permission.RESTART_SYSTEMUI"
+        android:protectionLevel="signature"/>
+    <uses-permission android:name="io.github.yuxiximyxx.lockisland.permission.RESTART_SYSTEMUI"/>
     <application android:label="@string/app_name" android:description="@string/app_subtitle"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true" android:theme="@style/Theme.LockIsland">

@@ -2,12 +2,9 @@ package io.github.yuxiximyxx.lockisland
 
 import android.app.Activity
 import android.app.KeyguardManager
-import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.Handler
@@ -31,7 +28,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
  * 高德 / 百度锁屏沉浸导航支持（默认关闭，需用户在设置页开启「锁屏沉浸导航」且在 LSPosed 勾选高德/百度）：
  * - 复用 OPPO livealert.immersive.card Messenger 协议（msg 11 bind -> msg 21 SurfacePackage）
  * - 高德：com.autonavi.minimap.immersenavi.AMapImmerseNaviService
- * - 百度：com.baidu.baidumaps.oem.mapshare.MapShareService（放行 u() 检查并通过桥接广播返回 Binder）
+ * - 百度：com.baidu.baidumaps.oem.mapshare.MapShareService（放行 u() 机型检查，宿主直接 bindService）
  * - 所有 Hook 严格做防御性 try-catch，开关关闭时零侵入
  */
 object ImmersiveNaviAppHooks {
@@ -39,10 +36,6 @@ object ImmersiveNaviAppHooks {
     const val PKG_BAIDU = "com.baidu.BaiduMap"
     const val AMAP_SERVICE = "com.autonavi.minimap.immersenavi.AMapImmerseNaviService"
     const val BAIDU_SERVICE = "com.baidu.baidumaps.oem.mapshare.MapShareService"
-    const val ACTION_BAIDU_BRIDGE = "io.github.yuxiximyxx.lockisland.action.BAIDU_NAVI_BRIDGE"
-    const val ACTION_BAIDU_BRIDGE_STOP = "io.github.yuxiximyxx.lockisland.action.BAIDU_NAVI_BRIDGE_STOP"
-
-    @Volatile private var baiduBridgeRegistered = false
 
     fun hook(lpparam: XC_LoadPackage.LoadPackageParam) {
         val cfg = Config.read()
@@ -85,43 +78,13 @@ object ImmersiveNaviAppHooks {
                 })
             } catch (_: Throwable) {}
 
-            XposedBridge.hookAllMethods(svcCls, "onBind", object : XC_MethodHook() {
-                override fun afterHookedMethod(p: MethodHookParam) {
-                    val svc = p.thisObject as? Service ?: return
-                    registerBaiduBridgeIfNeeded(svc.applicationContext, svcCls)
-                }
-            })
+            // 审查修（v0.7.0）：删去原百度桥广播接收器——全仓无发送方
+            // （宿主侧直接 bindService），exported 接收器只会让任意
+            // 应用拿到百度地图分享服务的 Binder。
             hookSurfaceCornerRadius(lpparam.classLoader, "baidu")
             LockIslandHook.diag("baidu: hooks installed")
         } catch (t: Throwable) {
             LockIslandHook.diag("baidu: hook skipped: ${t.message}")
-        }
-    }
-
-    private fun registerBaiduBridgeIfNeeded(appCtx: Context, svcCls: Class<*>) {
-        if (baiduBridgeRegistered) return
-        baiduBridgeRegistered = true
-        try {
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent?) {
-                    if (intent?.action != ACTION_BAIDU_BRIDGE) return
-                    val replyMessenger = intent.getParcelableExtra("reply", Messenger::class.java) ?: return
-                    try {
-                        val svc = svcCls.getConstructor().newInstance() as Service
-                        val bindIntent = Intent("livealert.immersive.card")
-                        val binder = svc.onBind(bindIntent)
-                        val msg = Message.obtain(null, 21).apply {
-                            data = Bundle().apply { putBinder("binder", binder) }
-                        }
-                        replyMessenger.send(msg)
-                    } catch (t: Throwable) {
-                        LockIslandHook.diag("baidu: bridge reply failed: ${t.message}")
-                    }
-                }
-            }
-            appCtx.registerReceiver(receiver, IntentFilter(ACTION_BAIDU_BRIDGE), Context.RECEIVER_EXPORTED)
-        } catch (t: Throwable) {
-            LockIslandHook.diag("baidu: bridge register failed: ${t.message}")
         }
     }
 
@@ -280,18 +243,37 @@ class ImmersiveNaviHost(private val ctx: Context) {
 class UnlockLaunchActivity : Activity() {
     companion object {
         const val EXTRA_TARGET_INTENT = "target_intent"
+        // 本模块包名（审查修 v0.7.0）：调用方在 SystemUI 进程，
+        // Intent(ctx, 类) 会把组件包名写成 com.android.systemui
+        // 导致拉起必失败回落直拉；必须显式指定模块包名。
+        // 魔方移植时此常量改 honortoolbox 包名。
+        const val MODULE_PACKAGE = "io.github.yuxiximyxx.lockisland"
 
         fun createLaunchIntent(ctx: Context, target: Intent): Intent =
-            Intent(ctx, UnlockLaunchActivity::class.java).apply {
+            Intent().apply {
+                component = ComponentName(MODULE_PACKAGE, UnlockLaunchActivity::class.java.name)
                 putExtra(EXTRA_TARGET_INTENT, target)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
             }
+
+        /** 本页 exported（SystemUI 跨包拉起），只放行大卡实际用到的
+         *  两类目标：应用启动 Intent 与热点/免打扰设置页，
+         *  防任意应用借本页当跳板拉任意组件（审查修 v0.7.0）。 */
+        fun isAllowedTarget(target: Intent): Boolean {
+            val a = target.action
+            if (a == android.provider.Settings.ACTION_WIRELESS_SETTINGS ||
+                a == android.provider.Settings.ACTION_ZEN_MODE_PRIORITY_SETTINGS
+            ) return true
+            return a == Intent.ACTION_MAIN &&
+                target.categories?.contains(Intent.CATEGORY_LAUNCHER) == true &&
+                target.component != null
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val target = intent?.getParcelableExtra(EXTRA_TARGET_INTENT, Intent::class.java)
-        if (target == null) {
+        if (target == null || !isAllowedTarget(target)) {
             finish()
             return
         }
