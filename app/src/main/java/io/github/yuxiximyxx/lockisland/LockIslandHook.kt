@@ -3054,10 +3054,7 @@ private object Island {
             })
             if (lwp.overlayRoot.parent !== panel) {
                 (lwp.overlayRoot.parent as? ViewGroup)?.removeView(lwp.overlayRoot)
-                panel.addView(
-                    lwp.overlayRoot,
-                    ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
-                )
+                panel.addView(lwp.overlayRoot, lwp.makeOverlayLayoutParams(panel))
             }
             liveWindowPanel = lwp
             livePanelMounted = true
@@ -3167,16 +3164,33 @@ private object Island {
             return Rect(loc[0], loc[1], loc[0] + c.width, loc[1] + c.height)
         }
 
+        private fun shortcutAnchorTopScreenY(): Int {
+            val dm = ctx.resources.displayMetrics
+            val minY = (dm.heightPixels * 0.55f).toInt()
+            var best = Int.MAX_VALUE
+            val loc = IntArray(2)
+            for (v in listOfNotNull(findCircleButton(leftShortcut), findCircleButton(rightShortcut), capsule)) {
+                if (v.isAttachedToWindow && v.width > 0 && v.height > 0) {
+                    v.getLocationOnScreen(loc)
+                    if (loc[1] in minY until dm.heightPixels) {
+                        if (loc[1] < best) best = loc[1]
+                    }
+                }
+            }
+            return if (best != Int.MAX_VALUE) best else (dm.heightPixels - dp(104))
+        }
+
         private fun openLiveWindow(card: IslandCard) {
             val lwp = ensureLiveWindowPanel() ?: return
             activeLiveCardId = card.id
             val model = toLiveCardModel(card)
             lwp.bind(model)
             val anchor = capsuleScreenRect()
+            val shortcutTop = shortcutAnchorTopScreenY()
             capsuleHost?.animate()?.cancel()
             capsuleHost?.animate()?.alpha(0f)?.scaleX(1.06f)?.scaleY(0.92f)?.setDuration(150L)?.start()
             lwp.overlayRoot.bringToFront()
-            lwp.openFromCapsuleRect(anchor)
+            lwp.openFromCapsuleRect(anchor, shortcutTop)
             refreshBracketVisibility()
 
             if (model.kind == LiveWindowKind.NAVI && cachedCfg.immersiveNaviEnabled) {

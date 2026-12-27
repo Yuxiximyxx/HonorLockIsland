@@ -1,8 +1,5 @@
 package io.github.yuxiximyxx.lockisland
 
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -25,14 +22,15 @@ import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RelativeLayout
 import android.widget.TextView
 
 /**
- * 仿华为 Live View Kit 锁屏沉浸实况窗大卡（纯 Kotlin + 荣耀原生真液态玻璃）：
- * - 复用 v0.6.8 动态 setLayerBackdrop 规则，保证普通锁屏采壁纸、音乐锁屏采封面背景
- * - 支持：手电筒调光、个人热点实时速率、免打扰快捷开关、时钟倒计时/秒表、录音实时声波、
- *   音乐大封面播控、导航转向/沉浸地图容器、外卖配送进度与外部实况通道
- * - 从底部胶囊精确锚点水滴变形展开，下滑跟手收起回底部胶囊
+ * 仿华为 Live View Kit 锁屏沉浸实况窗大卡（v0.7.1 精确定位 + 纯 GPU 底部中心支点弹性变形）：
+ * - 显式像素坐标停靠在底部手电筒/相机快捷按钮上方 18dp 处，左右留 16dp 边距，天然避让锁屏时钟、绝不跑偏；
+ * - 去掉易裁没的自定义路径裁剪，改用纯 GPU 硬件变换（pivotX=w/2, pivotY=h）从底部胶囊精确锚点弹性展开与收回；
+ * - 下滑收起手势走 onInterceptTouchEvent，点击子按钮/亮度滑块/勿扰开关零冲突；
+ * - 内容签名去重 + 原地刷新，杜绝 400ms tick 重复 removeAllViews() 导致闪烁或吞点击。
  */
 enum class LiveWindowKind {
     FLASHLIGHT, HOTSPOT, DND, CLOCK, RECORDER, MUSIC, NAVI, DELIVERY, GENERIC
@@ -83,44 +81,65 @@ interface LiveWindowActions {
 
 class LiveGlassCardView(ctx: Context, private val actions: LiveWindowActions) : FrameLayout(ctx) {
     private val density = ctx.resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
     private val radiusPx = 26f * density
+    private val easeOut = PathInterpolator(0.20f, 0.90f, 0.28f, 1f)
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1f * density
-        color = Color.argb(66, 255, 255, 255)
+        color = Color.argb(72, 255, 255, 255)
     }
     private val rect = RectF()
     private var lastGlassSig = ""
     private var glassMode = 0
 
+    // 下滑收起手势状态（通过 onInterceptTouchEvent 仅拦截明确向下滑动，放行全部子控件点击与横向拖动）
+    private var downX = 0f
+    private var downY = 0f
+    private var draggingDismiss = false
+    var onDragDismiss: (() -> Unit)? = null
+
     init {
         setWillNotDraw(false)
+        isClickable = true
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
                 outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
             }
         }
         clipToOutline = true
+        updateFallbackColors()
+    }
+
+    private fun updateFallbackColors() {
+        val bp = actions.getBackplaneColor()
+        val darkFg = actions.isDarkForeground()
+        val baseR = if (bp == 0) (if (darkFg) 242 else 28) else Color.red(bp)
+        val baseG = if (bp == 0) (if (darkFg) 244 else 32) else Color.green(bp)
+        val baseB = if (bp == 0) (if (darkFg) 248 else 42) else Color.blue(bp)
+        val rawA = Color.alpha(bp).coerceIn(40, 196)
+        val a = if (glassMode != 0) rawA.coerceIn(38, 72) else rawA.coerceAtLeast(188)
+        bodyPaint.color = Color.argb(a, baseR, baseG, baseB)
+        borderPaint.color = if (darkFg) Color.argb(46, 20, 20, 24) else Color.argb(76, 255, 255, 255)
     }
 
     fun refreshGlass(force: Boolean = false) {
-        if (width <= 0 || height <= 0) return
+        if (width <= 0 || height <= 0) {
+            updateFallbackColors()
+            return
+        }
         val sig = "${width}x$height:${actions.isDarkForeground()}:${actions.getBackplaneColor()}"
         if (!force && sig == lastGlassSig && glassMode != 0) return
         glassMode = actions.onApplyGlass(this, radiusPx.toInt())
         lastGlassSig = sig
-        val bp = actions.getBackplaneColor()
-        val rawA = Color.alpha(bp).coerceIn(32, 168)
-        val a = if (glassMode != 0) rawA.coerceAtMost(38) else rawA.coerceAtLeast(145)
-        bodyPaint.color = Color.argb(a, Color.red(bp), Color.green(bp), Color.blue(bp))
-        borderPaint.color = if (actions.isDarkForeground()) Color.argb(44, 24, 24, 28) else Color.argb(66, 255, 255, 255)
+        updateFallbackColors()
         invalidate()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0) post { refreshGlass(force = false) }
+        if (w > 0 && h > 0) post { refreshGlass(force = true) }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -128,6 +147,69 @@ class LiveGlassCardView(ctx: Context, private val actions: LiveWindowActions) : 
         canvas.drawRoundRect(rect, radiusPx, radiusPx, bodyPaint)
         super.onDraw(canvas)
         canvas.drawRoundRect(rect, radiusPx, radiusPx, borderPaint)
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.rawX
+                downY = ev.rawY
+                draggingDismiss = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.rawX - downX
+                val dy = ev.rawY - downY
+                if (dy > touchSlop && dy > Math.abs(dx) * 1.25f) {
+                    draggingDismiss = true
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                draggingDismiss = false
+            }
+        }
+        return false
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.rawX
+                downY = ev.rawY
+                draggingDismiss = false
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dy = ev.rawY - downY
+                if (!draggingDismiss && dy > touchSlop) {
+                    draggingDismiss = true
+                }
+                if (draggingDismiss) {
+                    val clamped = dy.coerceAtLeast(0f)
+                    val p = (clamped / (160f * density)).coerceIn(0f, 1f)
+                    translationY = clamped * 0.72f
+                    scaleX = 1f - 0.06f * p
+                    scaleY = 1f - 0.06f * p
+                    alpha = 1f - 0.35f * p
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (draggingDismiss) {
+                    val dy = ev.rawY - downY
+                    draggingDismiss = false
+                    if (ev.actionMasked == MotionEvent.ACTION_UP && dy > 52f * density) {
+                        onDragDismiss?.invoke()
+                    } else {
+                        animate()
+                            .translationY(0f).scaleX(1f).scaleY(1f).alpha(1f)
+                            .setDuration(200L).setInterpolator(easeOut).start()
+                    }
+                    return true
+                }
+            }
+        }
+        return true
     }
 }
 
@@ -139,9 +221,8 @@ class LiveWindowPanel(
     private fun dp(v: Int): Int = (v * density + 0.5f).toInt()
     private fun dpf(v: Float): Float = v * density
 
-    private val easeOut = PathInterpolator(0.20f, 0.90f, 0.28f, 1f)
-    private val easeInOut = PathInterpolator(0.32f, 0.04f, 0.22f, 1f)
-    private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
+    private val openInterp = PathInterpolator(0.18f, 0.96f, 0.26f, 1f)
+    private val closeInterp = PathInterpolator(0.32f, 0.04f, 0.22f, 1f)
 
     val overlayRoot: FrameLayout = FrameLayout(ctx).apply {
         visibility = View.GONE
@@ -149,17 +230,16 @@ class LiveWindowPanel(
         isFocusable = false
         clipChildren = false
         clipToPadding = false
+        elevation = dpf(16f)
     }
 
-    private val dropletHolder = DropletClipLayout(ctx).apply {
-        clipChildren = false
-        clipToPadding = false
+    private val glassCard = LiveGlassCardView(ctx, actions).apply {
+        onDragDismiss = { if (isOpen) actions.onDismissRequested() }
     }
 
-    private val glassCard = LiveGlassCardView(ctx, actions)
     private val contentCol = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(18), dp(14), dp(18), dp(16))
+        setPadding(dp(18), dp(14), dp(18), dp(14))
     }
 
     // 通用顶栏
@@ -185,32 +265,45 @@ class LiveWindowPanel(
         setPadding(dp(9), dp(3), dp(9), dp(3))
     }
 
-    // 动态内容区（按卡片种类切换）
     private val dynamicBody = FrameLayout(ctx)
     private val handleBar = View(ctx)
 
-    // 复用子组件
+    // 复用子组件引用（原地更新，绝不每 400ms removeAllViews）
     private var flashlightSlider: FlashlightSliderView? = null
     private var flashlightPctTv: TextView? = null
     private var hotspotSpark: HotspotSparkView? = null
     private var hotspotMetaTv: TextView? = null
+    private var dndAlarmsSw: DndSwitchView? = null
+    private var dndMediaSw: DndSwitchView? = null
+    private var dndRemindersSw: DndSwitchView? = null
     private var recorderWave: RecorderWaveView? = null
     private var recorderTimeTv: TextView? = null
+    private var recorderToggleBtn: TextView? = null
     private var clockDial: ClockDialView? = null
     private var clockTimeTv: TextView? = null
+    private var clockToggleBtn: TextView? = null
+    private var musicCoverIv: ImageView? = null
+    private var musicPlayBtn: TextView? = null
+    private var navArrowView: TurnArrowView? = null
+    private var navDistTv: TextView? = null
+    private var navRoadTv: TextView? = null
     private var navMapSlot: FrameLayout? = null
+    private var deliveryStepper: StepperView? = null
+    private var genericProgress: ProgressLineView? = null
 
-    private var morphAnim: ValueAnimator? = null
-    private var dragDownY = 0f
-    private var draggingDismiss = false
-    private var lastAnchorRect = Rect()
     private var currentKind: LiveWindowKind? = null
-    private var currentModel: LiveCardModel? = null
+    private var lastContentSig = ""
+    private var lastAnchorRect = Rect()
+    private var lastCardW = 0
+    private var lastCardH = 0
+    private var lastTargetLeftScreen = 0
+    private var lastTargetTopScreen = 0
+    private var lastShortcutTopScreen = 0
+
     var isOpen: Boolean = false
         private set
 
     init {
-        // 顶部图标 + 标题 + 徽章
         headerRow.addView(iconView, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(12) })
         val titleCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(titleView)
@@ -229,7 +322,6 @@ class LiveWindowPanel(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(14) })
 
-        // 底部下拉提示条
         handleBar.background = GradientDrawable().apply {
             cornerRadius = dpf(3f)
             setColor(Color.argb(95, 255, 255, 255))
@@ -242,36 +334,62 @@ class LiveWindowPanel(
         glassCard.addView(contentCol, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
         ))
-        dropletHolder.addView(glassCard, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-        ))
 
-        overlayRoot.addView(dropletHolder, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-        ).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            leftMargin = dp(18)
-            rightMargin = dp(18)
-        })
+        overlayRoot.addView(
+            glassCard,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP or Gravity.START
+            },
+        )
 
-        // 点击遮罩空白处收起
         overlayRoot.setOnClickListener {
             if (isOpen) actions.onDismissRequested()
         }
-        glassCard.setOnTouchListener { _, ev -> handleCardDragTouch(ev) }
+    }
+
+    fun makeOverlayLayoutParams(parent: ViewGroup): ViewGroup.LayoutParams = when (parent) {
+        is FrameLayout -> FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        )
+        is RelativeLayout -> RelativeLayout.LayoutParams(
+            RelativeLayout.LayoutParams.MATCH_PARENT,
+            RelativeLayout.LayoutParams.MATCH_PARENT,
+        )
+        else -> ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
     }
 
     fun getNaviMapContainer(): FrameLayout? = navMapSlot
 
     fun bind(model: LiveCardModel) {
-        currentModel = model
         val darkFg = actions.isDarkForeground()
-        val priColor = if (darkFg) Color.argb(242, 20, 20, 24) else Color.WHITE
-        val secColor = if (darkFg) Color.argb(176, 28, 28, 34) else Color.argb(205, 255, 255, 255)
+        val sig = buildString {
+            append(model.id).append('|').append(model.kind).append('|')
+            append(model.title).append('|').append(model.subtitle).append('|')
+            append(model.badge).append('|').append(model.playing).append('|')
+            append(model.progress).append('|').append(model.activeStep).append('|')
+            append(darkFg).append('|').append(model.flashlight?.percent).append('|')
+            append(model.hotspot?.detail).append('|').append(model.hotspot?.totalBytes).append('|')
+            append(model.hotspot?.durationSec).append('|')
+            append(model.dnd?.allowAlarms).append(model.dnd?.allowMedia).append(model.dnd?.allowReminders).append('|')
+            append(model.clock?.displayTime).append(model.clock?.running).append('|')
+            append(model.recorder?.displayTime).append(model.recorder?.running).append('|')
+            append(model.nav?.distance).append('|').append(model.nav?.roadName).append('|').append(model.nav?.eta)
+        }
+        val kindChanged = currentKind != model.kind
+        val needWaveTick = model.kind == LiveWindowKind.RECORDER || model.kind == LiveWindowKind.HOTSPOT
+        if (!kindChanged && sig == lastContentSig && !needWaveTick) return
+        lastContentSig = sig
 
-        titleView.text = model.title
+        val priColor = if (darkFg) Color.argb(242, 20, 20, 24) else Color.WHITE
+        val secColor = if (darkFg) Color.argb(176, 28, 28, 34) else Color.argb(208, 255, 255, 255)
+
+        if (titleView.text?.toString() != model.title) titleView.text = model.title
         titleView.setTextColor(priColor)
-        subtitleView.text = model.subtitle
+        if (subtitleView.text?.toString() != model.subtitle) subtitleView.text = model.subtitle
         subtitleView.setTextColor(secColor)
         subtitleView.visibility = if (model.subtitle.isBlank()) View.GONE else View.VISIBLE
 
@@ -283,11 +401,11 @@ class LiveWindowPanel(
         }
 
         if (model.badge.isNotBlank()) {
-            badgeView.text = model.badge
+            if (badgeView.text?.toString() != model.badge) badgeView.text = model.badge
             badgeView.setTextColor(Color.WHITE)
             badgeView.background = GradientDrawable().apply {
                 cornerRadius = dpf(12f)
-                setColor(Color.argb(215, Color.red(model.accentColor), Color.green(model.accentColor), Color.blue(model.accentColor)))
+                setColor(Color.argb(220, Color.red(model.accentColor), Color.green(model.accentColor), Color.blue(model.accentColor)))
             }
             badgeView.visibility = View.VISIBLE
         } else {
@@ -295,16 +413,19 @@ class LiveWindowPanel(
         }
 
         (handleBar.background as? GradientDrawable)?.setColor(
-            if (darkFg) Color.argb(72, 24, 24, 28) else Color.argb(96, 255, 255, 255),
+            if (darkFg) Color.argb(72, 24, 24, 28) else Color.argb(102, 255, 255, 255),
         )
 
-        if (currentKind != model.kind) {
+        if (kindChanged) {
             currentKind = model.kind
             rebuildDynamicBody(model, priColor, secColor, darkFg)
         } else {
             updateDynamicBodyInPlace(model, priColor, secColor, darkFg)
         }
         glassCard.refreshGlass(force = false)
+        if (isOpen && lastShortcutTopScreen > 0) {
+            positionCardAboveShortcuts(lastShortcutTopScreen)
+        }
     }
 
     private fun makeActionPill(label: String, bgColor: Int, textColor: Int, onClick: () -> Unit): TextView {
@@ -314,7 +435,7 @@ class LiveWindowPanel(
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(textColor)
             gravity = Gravity.CENTER
-            setPadding(dp(14), dp(9), dp(14), dp(9))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             background = GradientDrawable().apply {
                 cornerRadius = dpf(18f)
                 setColor(bgColor)
@@ -329,13 +450,25 @@ class LiveWindowPanel(
         flashlightPctTv = null
         hotspotSpark = null
         hotspotMetaTv = null
+        dndAlarmsSw = null
+        dndMediaSw = null
+        dndRemindersSw = null
         recorderWave = null
         recorderTimeTv = null
+        recorderToggleBtn = null
         clockDial = null
         clockTimeTv = null
+        clockToggleBtn = null
+        musicCoverIv = null
+        musicPlayBtn = null
+        navArrowView = null
+        navDistTv = null
+        navRoadTv = null
         navMapSlot = null
+        deliveryStepper = null
+        genericProgress = null
 
-        val subtleBtnBg = if (darkFg) Color.argb(32, 20, 20, 24) else Color.argb(42, 255, 255, 255)
+        val subtleBtnBg = if (darkFg) Color.argb(34, 20, 20, 24) else Color.argb(46, 255, 255, 255)
         val dangerBg = Color.parseColor("#E6FF3B30")
 
         when (model.kind) {
@@ -373,14 +506,13 @@ class LiveWindowPanel(
                     },
                 )
                 dynamicBody.addView(col)
-                updateDynamicBodyInPlace(model, priColor, secColor, darkFg)
             }
 
             LiveWindowKind.HOTSPOT -> {
                 val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
                 val spark = HotspotSparkView(ctx)
                 hotspotSpark = spark
-                col.addView(spark, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)))
+                col.addView(spark, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56)))
                 val meta = TextView(ctx).apply { textSize = 12f; setTextColor(secColor) }
                 hotspotMetaTv = meta
                 col.addView(meta, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -399,13 +531,11 @@ class LiveWindowPanel(
                     topMargin = dp(12)
                 })
                 dynamicBody.addView(col)
-                updateDynamicBodyInPlace(model, priColor, secColor, darkFg)
             }
 
             LiveWindowKind.DND -> {
                 val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-                val dnd = model.dnd
-                fun addToggleRow(label: String, checked: Boolean, which: DndToggle) {
+                fun addToggleRow(label: String, which: DndToggle): DndSwitchView {
                     val row = LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
@@ -413,7 +543,6 @@ class LiveWindowPanel(
                     }
                     val tv = TextView(ctx).apply { text = label; textSize = 13.5f; setTextColor(priColor) }
                     val sw = DndSwitchView(ctx).apply {
-                        this.checked = checked
                         this.accentColor = model.accentColor
                         this.darkForeground = darkFg
                     }
@@ -424,10 +553,11 @@ class LiveWindowPanel(
                         actions.onDndToggle(which)
                     }
                     col.addView(row)
+                    return sw
                 }
-                addToggleRow("允许闹钟响铃", dnd?.allowAlarms ?: true, DndToggle.ALARMS)
-                addToggleRow("允许媒体内容声音", dnd?.allowMedia ?: true, DndToggle.MEDIA)
-                addToggleRow("允许日程提醒", dnd?.allowReminders ?: false, DndToggle.REMINDERS)
+                dndAlarmsSw = addToggleRow("允许闹钟响铃", DndToggle.ALARMS)
+                dndMediaSw = addToggleRow("允许媒体内容声音", DndToggle.MEDIA)
+                dndRemindersSw = addToggleRow("允许日程提醒", DndToggle.REMINDERS)
 
                 val btnRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
                 btnRow.addView(
@@ -453,9 +583,7 @@ class LiveWindowPanel(
                 val dial = ClockDialView(ctx).apply { accentColor = model.accentColor }
                 clockDial = dial
                 val timeTv = TextView(ctx).apply {
-                    textSize = 28f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(priColor)
+                    textSize = 28f; typeface = Typeface.DEFAULT_BOLD; setTextColor(priColor)
                 }
                 clockTimeTv = timeTv
                 row.addView(dial, LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(14) })
@@ -463,11 +591,9 @@ class LiveWindowPanel(
                 col.addView(row)
 
                 val btnRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-                val toggleLabel = if (model.clock?.running == true) "暂停" else "继续"
-                btnRow.addView(
-                    makeActionPill(toggleLabel, subtleBtnBg, priColor) { actions.onClockAction("toggle") },
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) },
-                )
+                val tBtn = makeActionPill("暂停", subtleBtnBg, priColor) { actions.onClockAction("toggle") }
+                clockToggleBtn = tBtn
+                btnRow.addView(tBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
                 btnRow.addView(
                     makeActionPill("关闭", dangerBg, Color.WHITE) { actions.onClockAction("close") },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
@@ -476,7 +602,6 @@ class LiveWindowPanel(
                     topMargin = dp(12)
                 })
                 dynamicBody.addView(col)
-                updateDynamicBodyInPlace(model, priColor, secColor, darkFg)
             }
 
             LiveWindowKind.RECORDER -> {
@@ -484,9 +609,7 @@ class LiveWindowPanel(
                 val wave = RecorderWaveView(ctx)
                 recorderWave = wave
                 val timeTv = TextView(ctx).apply {
-                    textSize = 24f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(priColor)
+                    textSize = 24f; typeface = Typeface.DEFAULT_BOLD; setTextColor(priColor)
                 }
                 recorderTimeTv = timeTv
                 col.addView(timeTv)
@@ -494,11 +617,9 @@ class LiveWindowPanel(
                     topMargin = dp(8)
                 })
                 val btnRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-                val toggleLabel = if (model.recorder?.running == true) "暂停" else "继续"
-                btnRow.addView(
-                    makeActionPill(toggleLabel, subtleBtnBg, priColor) { actions.onRecorderAction("toggle") },
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) },
-                )
+                val tBtn = makeActionPill("暂停", subtleBtnBg, priColor) { actions.onRecorderAction("toggle") }
+                recorderToggleBtn = tBtn
+                btnRow.addView(tBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
                 btnRow.addView(
                     makeActionPill("结束录音", dangerBg, Color.WHITE) { actions.onRecorderAction("stop") },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
@@ -507,7 +628,6 @@ class LiveWindowPanel(
                     topMargin = dp(12)
                 })
                 dynamicBody.addView(col)
-                updateDynamicBodyInPlace(model, priColor, secColor, darkFg)
             }
 
             LiveWindowKind.MUSIC -> {
@@ -524,10 +644,9 @@ class LiveWindowPanel(
                         }
                     }
                     clipToOutline = true
-                    if (model.albumArt != null) setImageBitmap(model.albumArt)
-                    else if (model.iconDrawable != null) setImageDrawable(model.iconDrawable)
                     setOnClickListener { actions.onMusicCoverTap() }
                 }
+                musicCoverIv = cover
                 val tip = TextView(ctx).apply {
                     text = "点按封面进入荣耀音乐锁屏"
                     textSize = 12f
@@ -542,10 +661,9 @@ class LiveWindowPanel(
                     makeActionPill("上一曲", subtleBtnBg, priColor) { actions.onMusicPrev() },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) },
                 )
-                ctrlRow.addView(
-                    makeActionPill(if (model.playing) "暂停" else "播放", model.accentColor, Color.WHITE) { actions.onMusicPlayPause() },
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply { rightMargin = dp(8) },
-                )
+                val pBtn = makeActionPill("播放", model.accentColor, Color.WHITE) { actions.onMusicPlayPause() }
+                musicPlayBtn = pBtn
+                ctrlRow.addView(pBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply { rightMargin = dp(8) })
                 ctrlRow.addView(
                     makeActionPill("下一曲", subtleBtnBg, priColor) { actions.onMusicNext() },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
@@ -558,29 +676,23 @@ class LiveWindowPanel(
 
             LiveWindowKind.NAVI -> {
                 val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-                val nav = model.nav
                 val topRow = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
-                val arrow = TurnArrowView(ctx).apply {
-                    maneuver = nav?.maneuver ?: NavTextParser.MANEUVER_STRAIGHT
-                    arrowColor = priColor
-                }
+                val arrow = TurnArrowView(ctx)
+                navArrowView = arrow
                 val infoCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-                infoCol.addView(TextView(ctx).apply {
-                    text = nav?.distance?.ifBlank { model.title } ?: model.title
-                    textSize = 22f; typeface = Typeface.DEFAULT_BOLD; setTextColor(priColor)
-                })
-                infoCol.addView(TextView(ctx).apply {
-                    text = listOfNotNull(nav?.roadName?.takeIf { it.isNotBlank() }, nav?.eta?.takeIf { it.isNotBlank() }).joinToString(" · ")
-                    textSize = 12.5f; setTextColor(secColor)
-                })
+                val dTv = TextView(ctx).apply { textSize = 22f; typeface = Typeface.DEFAULT_BOLD; setTextColor(priColor) }
+                val rTv = TextView(ctx).apply { textSize = 12.5f; setTextColor(secColor) }
+                navDistTv = dTv
+                navRoadTv = rTv
+                infoCol.addView(dTv)
+                infoCol.addView(rTv)
                 topRow.addView(arrow, LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(12) })
                 topRow.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 col.addView(topRow)
 
-                // 沉浸地图投屏槽（仅当用户开启沉浸导航且高德/百度成功返回 SurfacePackage 时可见）
                 val slot = FrameLayout(ctx).apply {
                     visibility = View.GONE
                     outlineProvider = object : ViewOutlineProvider() {
@@ -591,7 +703,7 @@ class LiveWindowPanel(
                     clipToOutline = true
                 }
                 navMapSlot = slot
-                col.addView(slot, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(180)).apply {
+                col.addView(slot, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(176)).apply {
                     topMargin = dp(10)
                 })
                 col.addView(
@@ -605,22 +717,12 @@ class LiveWindowPanel(
 
             LiveWindowKind.DELIVERY, LiveWindowKind.GENERIC -> {
                 val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-                if (model.steps.size >= 2) {
-                    val stepper = StepperView(ctx).apply {
-                        steps = model.steps
-                        activeIndex = model.activeStep
-                        accentColor = model.accentColor
-                        darkForeground = darkFg
-                    }
-                    col.addView(stepper, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36)))
-                } else if (model.progress >= 0f) {
-                    val line = ProgressLineView(ctx).apply {
-                        progress = model.progress
-                        accentColor = model.accentColor
-                        darkForeground = darkFg
-                    }
-                    col.addView(line, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(8)))
-                }
+                val stepper = StepperView(ctx)
+                deliveryStepper = stepper
+                col.addView(stepper, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36)))
+                val line = ProgressLineView(ctx)
+                genericProgress = line
+                col.addView(line, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(8)))
                 col.addView(
                     makeActionPill("查看详情", subtleBtnBg, priColor) { actions.onOpenAppOrNotif(model.pkg) },
                     LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -630,6 +732,7 @@ class LiveWindowPanel(
                 dynamicBody.addView(col)
             }
         }
+        updateDynamicBodyInPlace(model, priColor, secColor, darkFg)
     }
 
     private fun updateDynamicBodyInPlace(model: LiveCardModel, priColor: Int, secColor: Int, darkFg: Boolean) {
@@ -645,12 +748,19 @@ class LiveWindowPanel(
                 val st = model.hotspot ?: return
                 hotspotSpark?.setSamples(st.history)
                 hotspotMetaTv?.setTextColor(secColor)
-                hotspotMetaTv?.text = "实时速率 ${HotspotSupport.formatSpeed(st.speedBps)} · 本次已共享 ${HotspotSupport.formatBytes(st.totalBytes)} · 时长 ${HotspotSupport.formatDuration(st.durationSec)}"
+                hotspotMetaTv?.text = "实时速率 ${HotspotSupport.formatSpeed(st.speedBps)} · 已共享 ${HotspotSupport.formatBytes(st.totalBytes)} · 时长 ${HotspotSupport.formatDuration(st.durationSec)}"
+            }
+            LiveWindowKind.DND -> {
+                val d = model.dnd ?: return
+                dndAlarmsSw?.apply { checked = d.allowAlarms; accentColor = model.accentColor; darkForeground = darkFg }
+                dndMediaSw?.apply { checked = d.allowMedia; accentColor = model.accentColor; darkForeground = darkFg }
+                dndRemindersSw?.apply { checked = d.allowReminders; accentColor = model.accentColor; darkForeground = darkFg }
             }
             LiveWindowKind.CLOCK -> {
                 val ck = model.clock ?: return
                 clockTimeTv?.text = ck.displayTime
                 clockTimeTv?.setTextColor(priColor)
+                clockToggleBtn?.text = if (ck.running) "暂停" else "继续"
                 val p = if (ck.totalSec > 0L) (ck.remainSec.toFloat() / ck.totalSec.toFloat()).coerceIn(0f, 1f) else 0.7f
                 clockDial?.progress = p
             }
@@ -658,160 +768,206 @@ class LiveWindowPanel(
                 val rec = model.recorder ?: return
                 recorderTimeTv?.text = rec.displayTime
                 recorderTimeTv?.setTextColor(priColor)
+                recorderToggleBtn?.text = if (rec.running) "暂停" else "继续"
                 recorderWave?.pushSample(rec.amplitude, rec.running)
             }
-            LiveWindowKind.MUSIC, LiveWindowKind.DND, LiveWindowKind.NAVI, LiveWindowKind.DELIVERY, LiveWindowKind.GENERIC -> {
-                rebuildDynamicBody(model, priColor, secColor, darkFg)
+            LiveWindowKind.MUSIC -> {
+                musicCoverIv?.let { iv ->
+                    if (model.albumArt != null) iv.setImageBitmap(model.albumArt)
+                    else if (model.iconDrawable != null) iv.setImageDrawable(model.iconDrawable)
+                }
+                musicPlayBtn?.text = if (model.playing) "暂停" else "播放"
+            }
+            LiveWindowKind.NAVI -> {
+                val nav = model.nav
+                navArrowView?.apply {
+                    maneuver = nav?.maneuver ?: NavTextParser.MANEUVER_STRAIGHT
+                    arrowColor = priColor
+                }
+                navDistTv?.apply {
+                    text = nav?.distance?.ifBlank { model.title } ?: model.title
+                    setTextColor(priColor)
+                }
+                navRoadTv?.apply {
+                    text = listOfNotNull(nav?.roadName?.takeIf { it.isNotBlank() }, nav?.eta?.takeIf { it.isNotBlank() }).joinToString(" · ")
+                    setTextColor(secColor)
+                }
+            }
+            LiveWindowKind.DELIVERY, LiveWindowKind.GENERIC -> {
+                if (model.steps.size >= 2) {
+                    deliveryStepper?.apply {
+                        visibility = View.VISIBLE
+                        steps = model.steps
+                        activeIndex = model.activeStep
+                        accentColor = model.accentColor
+                        darkForeground = darkFg
+                    }
+                    genericProgress?.visibility = View.GONE
+                } else if (model.progress >= 0f) {
+                    deliveryStepper?.visibility = View.GONE
+                    genericProgress?.apply {
+                        visibility = View.VISIBLE
+                        progress = model.progress
+                        accentColor = model.accentColor
+                        darkForeground = darkFg
+                    }
+                } else {
+                    deliveryStepper?.visibility = View.GONE
+                    genericProgress?.visibility = View.GONE
+                }
             }
         }
     }
 
-    /** 从底部胶囊锚点水滴变形展开 */
-    fun openFromCapsuleRect(anchorRect: Rect) {
+    /**
+     * 显式像素计算大卡位置：停靠在底部手电筒/相机快捷按钮上方 18dp 处，左右各留 16dp。
+     * 先同步 measure 出真实高度，绝不依赖未 layout 时的 post 盲算。
+     */
+    fun positionCardAboveShortcuts(shortcutTopScreenY: Int) {
+        val dm = ctx.resources.displayMetrics
+        val parent = overlayRoot.parent as? ViewGroup
+        val panelW = (parent?.width ?: 0).takeIf { it > 0 } ?: dm.widthPixels
+        val panelH = (parent?.height ?: 0).takeIf { it > 0 } ?: dm.heightPixels
+        val panelLoc = IntArray(2)
+        parent?.getLocationOnScreen(panelLoc)
+
+        val sideMargin = dp(16)
+        val cardW = (panelW - sideMargin * 2).coerceAtLeast(dp(240))
+        val maxCardH = (panelH * 0.52f).toInt().coerceAtLeast(dp(220))
+        glassCard.measure(
+            View.MeasureSpec.makeMeasureSpec(cardW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(maxCardH, View.MeasureSpec.AT_MOST),
+        )
+        val cardH = glassCard.measuredHeight.coerceIn(dp(120), maxCardH)
+
+        val shortcutTopInPanel = if (shortcutTopScreenY > 0) {
+            (shortcutTopScreenY - panelLoc[1]).coerceIn((panelH * 0.55f).toInt(), panelH - dp(36))
+        } else {
+            panelH - dp(104)
+        }
+        val minTop = dp(80)
+        val maxTop = (panelH - cardH - dp(24)).coerceAtLeast(minTop)
+        val targetTop = (shortcutTopInPanel - dp(18) - cardH).coerceIn(minTop, maxTop)
+
+        val lp = (glassCard.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(cardW, FrameLayout.LayoutParams.WRAP_CONTENT)
+        if (lp.width != cardW || lp.leftMargin != sideMargin || lp.topMargin != targetTop ||
+            lp.gravity != (Gravity.TOP or Gravity.START)
+        ) {
+            lp.width = cardW
+            lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.leftMargin = sideMargin
+            lp.topMargin = targetTop
+            glassCard.layoutParams = lp
+        }
+
+        lastCardW = cardW
+        lastCardH = cardH
+        lastTargetLeftScreen = panelLoc[0] + sideMargin
+        lastTargetTopScreen = panelLoc[1] + targetTop
+        lastShortcutTopScreen = shortcutTopScreenY
+    }
+
+    /** 纯 GPU 底部中心支点弹性展开：直接从底部胶囊精确坐标缩放到快捷按钮上方停靠位，零路径裁剪、绝不跑偏 */
+    fun openFromCapsuleRect(anchorRect: Rect, shortcutTopScreenY: Int) {
         lastAnchorRect.set(anchorRect)
         isOpen = true
-        morphAnim?.cancel()
+        glassCard.animate().cancel()
         overlayRoot.visibility = View.VISIBLE
         overlayRoot.alpha = 1f
-        dropletHolder.visibility = View.VISIBLE
-        dropletHolder.translationY = 0f
-        dropletHolder.scaleX = 1f
-        dropletHolder.scaleY = 1f
-        dropletHolder.alpha = 1f
-        dropletHolder.clearMorphClip()
+        overlayRoot.bringToFront()
 
-        dropletHolder.post {
-            glassCard.refreshGlass(force = true)
-            val cardLoc = IntArray(2)
-            dropletHolder.getLocationOnScreen(cardLoc)
-            val cw = dropletHolder.width.toFloat().coerceAtLeast(1f)
-            val ch = dropletHolder.height.toFloat().coerceAtLeast(1f)
-            val startLeft = (anchorRect.left - cardLoc[0]).toFloat().coerceIn(0f, cw * 0.4f)
-            val startRight = (anchorRect.right - cardLoc[0]).toFloat().coerceIn(cw * 0.6f, cw)
-            val startH = anchorRect.height().toFloat().coerceIn(dpf(42f), ch)
-            val startDy = ((anchorRect.centerY() - (cardLoc[1] + ch / 2f))).coerceIn(-dpf(360f), dpf(420f))
+        positionCardAboveShortcuts(shortcutTopScreenY)
 
-            morphAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 280L
-                interpolator = easeOut
-                addUpdateListener { va ->
-                    val t = va.animatedValue as Float
-                    val l = startLeft * (1f - t)
-                    val r = startRight + (cw - startRight) * t
-                    val curH = startH + (ch - startH) * t
-                    val top = (ch - curH) / 2f
-                    val rad = (startH / 2f) + (dpf(26f) - startH / 2f) * t
-                    dropletHolder.translationY = startDy * (1f - t)
-                    dropletHolder.setMorphClip(l, top, r, top + curH, rad, (78 * (1f - t * 0.3f)).toInt())
-                    contentCol.alpha = ((t - 0.15f) / 0.85f).coerceIn(0f, 1f)
-                }
-                addListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        dropletHolder.translationY = 0f
-                        dropletHolder.clearMorphClip()
-                        contentCol.alpha = 1f
-                    }
-                })
-                start()
+        val cw = lastCardW.toFloat().coerceAtLeast(dpf(240f))
+        val ch = lastCardH.toFloat().coerceAtLeast(dpf(120f))
+        val startScaleX = if (anchorRect.width() > 0) (anchorRect.width().toFloat() / cw).coerceIn(0.32f, 0.92f) else 0.55f
+        val startScaleY = if (anchorRect.height() > 0) (anchorRect.height().toFloat() / ch).coerceIn(0.18f, 0.65f) else 0.30f
+        val startTx = if (anchorRect.width() > 0) {
+            (anchorRect.centerX() - (lastTargetLeftScreen + cw / 2f)).coerceIn(-dpf(80f), dpf(80f))
+        } else 0f
+        val startTy = if (anchorRect.height() > 0) {
+            (anchorRect.bottom - (lastTargetTopScreen + ch)).coerceIn(dpf(14f), dpf(150f))
+        } else dpf(54f)
+
+        glassCard.pivotX = cw / 2f
+        glassCard.pivotY = ch
+        glassCard.scaleX = startScaleX
+        glassCard.scaleY = startScaleY
+        glassCard.translationX = startTx
+        glassCard.translationY = startTy
+        glassCard.alpha = 0.25f
+
+        glassCard.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .translationX(0f)
+            .translationY(0f)
+            .alpha(1f)
+            .setDuration(260L)
+            .setInterpolator(openInterp)
+            .withEndAction {
+                glassCard.refreshGlass(force = true)
             }
-        }
+            .start()
+
+        glassCard.post { glassCard.refreshGlass(force = true) }
+        LockIslandHook.diag(
+            "liveWin: open geom card=${lastCardW}x${lastCardH} target=(${lastTargetLeftScreen},${lastTargetTopScreen}) anchor=$anchorRect shortcutTop=$shortcutTopScreenY",
+        )
     }
 
-    /** 双向镜像收起回底部胶囊锚点 */
+    /** 纯 GPU 双向镜像收拢回底部胶囊锚点 */
     fun closeToCapsuleRect(anchorRect: Rect? = null, onFinished: () -> Unit) {
         if (!isOpen && overlayRoot.visibility != View.VISIBLE) {
             onFinished()
             return
         }
         isOpen = false
-        morphAnim?.cancel()
-        val target = anchorRect ?: lastAnchorRect
-        val cardLoc = IntArray(2)
-        dropletHolder.getLocationOnScreen(cardLoc)
-        val cw = dropletHolder.width.toFloat().coerceAtLeast(1f)
-        val ch = dropletHolder.height.toFloat().coerceAtLeast(1f)
-        val endLeft = (target.left - cardLoc[0]).toFloat().coerceIn(0f, cw * 0.4f)
-        val endRight = (target.right - cardLoc[0]).toFloat().coerceIn(cw * 0.6f, cw)
-        val endH = target.height().toFloat().coerceIn(dpf(42f), ch)
-        val startDy = dropletHolder.translationY
-        val endDy = (target.centerY() - (cardLoc[1] + ch / 2f)).coerceIn(-dpf(360f), dpf(420f))
+        glassCard.animate().cancel()
+        val target = anchorRect?.takeIf { it.width() > 0 && it.height() > 0 } ?: lastAnchorRect
+        val cw = (glassCard.width.takeIf { it > 0 } ?: lastCardW).toFloat().coerceAtLeast(dpf(240f))
+        val ch = (glassCard.height.takeIf { it > 0 } ?: lastCardH).toFloat().coerceAtLeast(dpf(120f))
+        val endScaleX = if (target.width() > 0) (target.width().toFloat() / cw).coerceIn(0.32f, 0.92f) else 0.55f
+        val endScaleY = if (target.height() > 0) (target.height().toFloat() / ch).coerceIn(0.18f, 0.65f) else 0.30f
+        val endTx = if (target.width() > 0) {
+            (target.centerX() - (lastTargetLeftScreen + cw / 2f)).coerceIn(-dpf(80f), dpf(80f))
+        } else 0f
+        val endTy = if (target.height() > 0) {
+            (target.bottom - (lastTargetTopScreen + ch)).coerceIn(dpf(14f), dpf(150f))
+        } else dpf(54f)
 
-        morphAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 230L
-            interpolator = easeInOut
-            addUpdateListener { va ->
-                val t = va.animatedValue as Float
-                val l = endLeft * t
-                val r = cw + (endRight - cw) * t
-                val curH = ch + (endH - ch) * t
-                val top = (ch - curH) / 2f
-                val rad = dpf(26f) + (endH / 2f - dpf(26f)) * t
-                dropletHolder.translationY = startDy + (endDy - startDy) * t
-                dropletHolder.alpha = (1f - t * 0.85f).coerceIn(0f, 1f)
-                dropletHolder.setMorphClip(l, top, r, top + curH, rad, (64 * (1f - t)).toInt())
-                contentCol.alpha = (1f - t * 1.4f).coerceIn(0f, 1f)
+        glassCard.pivotX = cw / 2f
+        glassCard.pivotY = ch
+        glassCard.animate()
+            .scaleX(endScaleX)
+            .scaleY(endScaleY)
+            .translationX(endTx)
+            .translationY(endTy)
+            .alpha(0f)
+            .setDuration(200L)
+            .setInterpolator(closeInterp)
+            .withEndAction {
+                overlayRoot.visibility = View.GONE
+                glassCard.scaleX = 1f
+                glassCard.scaleY = 1f
+                glassCard.translationX = 0f
+                glassCard.translationY = 0f
+                glassCard.alpha = 1f
+                onFinished()
             }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    overlayRoot.visibility = View.GONE
-                    dropletHolder.clearMorphClip()
-                    dropletHolder.translationY = 0f
-                    dropletHolder.alpha = 1f
-                    contentCol.alpha = 1f
-                    onFinished()
-                }
-            })
-            start()
-        }
+            .start()
     }
 
     fun hideImmediate() {
         isOpen = false
-        morphAnim?.cancel()
+        glassCard.animate().cancel()
         overlayRoot.visibility = View.GONE
-        dropletHolder.clearMorphClip()
-        dropletHolder.translationY = 0f
-        dropletHolder.alpha = 1f
-        contentCol.alpha = 1f
-    }
-
-    private fun handleCardDragTouch(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                dragDownY = ev.rawY
-                draggingDismiss = false
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val dy = ev.rawY - dragDownY
-                if (!draggingDismiss && dy > touchSlop) {
-                    draggingDismiss = true
-                }
-                if (draggingDismiss) {
-                    val clamped = dy.coerceAtLeast(0f)
-                    val p = (clamped / dpf(160f)).coerceIn(0f, 1f)
-                    dropletHolder.translationY = clamped * 0.72f
-                    dropletHolder.scaleX = 1f - 0.06f * p
-                    dropletHolder.scaleY = 1f - 0.06f * p
-                    dropletHolder.alpha = 1f - 0.35f * p
-                    return true
-                }
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (draggingDismiss) {
-                    val dy = ev.rawY - dragDownY
-                    draggingDismiss = false
-                    if (ev.actionMasked == MotionEvent.ACTION_UP && dy > dpf(54f)) {
-                        actions.onDismissRequested()
-                    } else {
-                        dropletHolder.animate()
-                            .translationY(0f).scaleX(1f).scaleY(1f).alpha(1f)
-                            .setDuration(200L).setInterpolator(easeOut).start()
-                    }
-                    return true
-                }
-            }
-        }
-        return false
+        glassCard.scaleX = 1f
+        glassCard.scaleY = 1f
+        glassCard.translationX = 0f
+        glassCard.translationY = 0f
+        glassCard.alpha = 1f
     }
 }
