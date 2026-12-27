@@ -56,8 +56,7 @@ jobs:
           name: HonorLockIsland ${{ env.VER }}
           body: |
             ## HonorLockIsland ${{ env.VER }}
-            Antigravity 分支合入（v0.7.0）：锁屏沉浸实况窗大卡（点按实况/音乐胶囊水滴展开）、系统实况（手电筒调光/个人热点速率/免打扰/时钟倒计时/录音波形）、高德/百度沉浸导航（默认关）、外部实况通道、普通通知聚合卡、胶囊↔原厂通知栈双向液态展开、胶囊边角装饰框。
-            审查修：重启 SystemUI 广播加签名权限门控并删无条件 su 兜底；删百度桥死接收器；解锁中转页修组件包名并校验目标；录音振幅 hook 加开关门控；时钟无进程 hook 不进作用域。
-            作用域：com.android.systemui、com.hihonor.wallpapereditor、com.hihonor.soundrecorder（录音波形）、com.autonavi.minimap / com.baidu.BaiduMap（沉浸导航，默认关，按需勾选）。
+            Antigravity 分支合入（v0.7.1）：实况窗大卡改为显式锚定在底部手电筒/相机快捷钮上方 18dp（左右 16dp 边距）；展开/收起去掉水滴路径裁剪，改纯 GPU 底部中心支点缩放形变；内容签名去重+各卡原地刷新，400ms tick 不再反复重建动态区（防闪烁/吞点击）；下滑收起改 onInterceptTouchEvent 拦截、子按钮与滑块点击不冲突。玻璃采样链未动（onApplyGlass 不变），仅兜底底色不透明度上调。
+            作用域（与 v0.7.0 相同，无新增）：com.android.systemui、com.hihonor.wallpapereditor、com.hihonor.soundrecorder（录音波形）、com.autonavi.minimap / com.baidu.BaiduMap（沉浸导航，默认关，按需勾选）。
             未真机验证。
           files: dist/*.apk
